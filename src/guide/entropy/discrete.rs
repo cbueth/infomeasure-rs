@@ -97,7 +97,8 @@
 //!
 //! Every discrete entropy estimator has borrowed-slice constructors
 //! (`from_slice` / `from_slice_with_alphabet` on the estimator type, and
-//! `new_*_from_slice` / `new_*_from_slice_with_alphabet` on [`Entropy`]) that
+//! `new_*_from_slice` / `new_*_from_slice_with_alphabet` on
+//! [`Entropy`](crate::estimators::entropy::Entropy)) that
 //! avoid copying the raw observation sequence. They preserve the estimator's
 //! parameters (Bayes `alpha` / `k_override`, ANSB `k_override` / threshold,
 //! NSB `k_override`).
@@ -119,8 +120,11 @@
 //! ```
 //!
 //! Borrowed, known-alphabet and counts-based constructions are
-//! **global-value-only**: [`OptionalLocalValues::supports_local`] is `false`
-//! and [`OptionalLocalValues::local_values_opt`] returns an error (owned
+//! **global-value-only**:
+//! [`OptionalLocalValues::supports_local`](crate::estimators::traits::OptionalLocalValues::supports_local)
+//! is `false` and
+//! [`OptionalLocalValues::local_values_opt`](crate::estimators::traits::OptionalLocalValues::local_values_opt)
+//! returns an error (owned
 //! constructors keep their previous local-value behaviour). Global and local
 //! requests do not mutate the estimator, so call order never changes which
 //! results are available. See
