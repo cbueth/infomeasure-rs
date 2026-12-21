@@ -51,7 +51,10 @@
 //! values with a leaner setup for callers that know the alphabet and only need
 //! the average:
 //!
-//! - [`DenseCmiBuilder::with_alphabet`] skips the scan (codes must be 0-based),
+//! - [`DenseCmiBuilder::with_alphabet`] validates the declared 0-based alphabet
+//!   during the single counting pass instead of inferring ranges with a min/max
+//!   scan, and falls back to the inferred/generic path if any code is out of
+//!   range,
 //! - [`DenseCmiBuilder::global_only`] retains no inputs and returns
 //!   [`DenseCmiGlobal`], which does **not** implement [`LocalValues`], so a
 //!   local request cannot silently produce garbage.
@@ -60,6 +63,7 @@
 //! [`LocalValues`]: crate::estimators::traits::LocalValues
 
 use crate::estimators::approaches::discrete::DiscreteConditionalMutualInformation;
+use crate::estimators::approaches::discrete::discrete_utils::reduce_views_compact;
 use crate::estimators::approaches::discrete::mle::DiscreteEntropy;
 use crate::estimators::traits::{
     ConditionalMutualInformationEstimator, GlobalValue, OptionalLocalValues,
@@ -136,6 +140,7 @@ struct DensePlan {
     n: usize,
     n_series: usize,
     col_min: Vec<i32>,
+    col_range: Vec<usize>,
     col_stride: Vec<usize>,
     var_range: Vec<usize>,
     var_joint_stride: Vec<usize>,
@@ -145,6 +150,9 @@ struct DensePlan {
     joint_len: usize,
     dense_joint: bool,
     marginal_len: usize,
+    /// True when the alphabet was declared by the caller rather than inferred;
+    /// the counting pass validates each code against `col_range`.
+    check_bounds: bool,
 }
 
 impl DensePlan {
@@ -163,6 +171,7 @@ impl DensePlan {
         let n_series = n_vars - 1;
 
         let mut col_min = vec![0i32; cols.len()];
+        let mut col_range = vec![0usize; cols.len()];
         let mut col_stride = vec![0usize; cols.len()];
         let mut var_range = vec![0usize; n_vars];
         for (v, idxs) in var_cols.iter().enumerate() {
@@ -172,6 +181,7 @@ impl DensePlan {
             let mut range_total = 1usize;
             for &c in idxs {
                 let (mn, rng) = match alphabet {
+                    Some(0) => return None,
                     Some(k) => (0i32, k),
                     None => {
                         let (mn, mx) = cols[c]
@@ -184,6 +194,7 @@ impl DensePlan {
                     }
                 };
                 col_min[c] = mn;
+                col_range[c] = rng;
                 col_stride[c] = range_total;
                 range_total = range_total.checked_mul(rng)?;
             }
@@ -226,6 +237,7 @@ impl DensePlan {
             n,
             n_series,
             col_min,
+            col_range,
             col_stride,
             var_range,
             var_joint_stride,
@@ -234,9 +246,30 @@ impl DensePlan {
             joint_len,
             dense_joint,
             marginal_len: marginal_cells as usize,
+            check_bounds: alphabet.is_some(),
         })
     }
 }
+
+/// Translate a raw code to its per-column offset, validating it when a
+/// declared alphabet is in use. In the inferred case the plan's range already
+/// covers every observed value, so no bounds check is needed.
+#[inline]
+fn indexed_code(v: i32, min: i32, range: usize, check: bool) -> Option<usize> {
+    let code = v - min;
+    if check && (code < 0 || code as usize >= range) {
+        None
+    } else {
+        Some(code as usize)
+    }
+}
+
+/// Counting result for the dense-joint path: joint, marginal, conditioning
+/// counts, and the summed global value.
+type DenseCountResult = (Vec<u32>, Vec<u32>, Vec<u32>, f64);
+
+/// Counting result for the sparse-joint path.
+type SparseCountResult = (FxHashMap<u64, u32>, Vec<u32>, Vec<u32>, f64);
 
 /// Joint-count storage.
 enum Joint {
@@ -261,27 +294,28 @@ impl Joint {
 ///
 /// The joint is accumulated either in a dense table or in a hash map, chosen by
 /// [`DensePlan`]. The two are fully separate loops (see [`count_dense_flat`] and
-/// [`count_sparse_flat`]) so the dense path keeps its tight indexing.
+/// [`count_sparse_flat`]) so the dense path keeps its tight indexing. Returns
+/// `None` if a declared alphabet is violated by an input code.
 fn count(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (Joint, Vec<u32>, Vec<u32>, f64) {
+) -> Option<(Joint, Vec<u32>, Vec<u32>, f64)> {
     let flat = var_cols[..plan.n_series].iter().all(|g| g.len() == 1);
     if plan.dense_joint {
         let (joint, marginal, cond, global) = if flat {
-            count_dense_flat(cols, var_cols, plan)
+            count_dense_flat(cols, var_cols, plan)?
         } else {
-            count_dense_grouped(cols, var_cols, plan)
+            count_dense_grouped(cols, var_cols, plan)?
         };
-        (Joint::Dense(joint), marginal, cond, global)
+        Some((Joint::Dense(joint), marginal, cond, global))
     } else {
         let (joint, marginal, cond, global) = if flat {
-            count_sparse_flat(cols, var_cols, plan)
+            count_sparse_flat(cols, var_cols, plan)?
         } else {
-            count_sparse_grouped(cols, var_cols, plan)
+            count_sparse_grouped(cols, var_cols, plan)?
         };
-        (Joint::Sparse(joint), marginal, cond, global)
+        Some((Joint::Sparse(joint), marginal, cond, global))
     }
 }
 
@@ -293,57 +327,65 @@ fn count_dense_flat(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>, f64) {
+) -> Option<DenseCountResult> {
     let mut joint = vec![0u32; plan.joint_len];
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
 
-    let series: Vec<(&[i32], i32)> = (0..plan.n_series)
+    let series: Vec<(&[i32], i32, usize)> = (0..plan.n_series)
         .map(|i| {
             let c = var_cols[i][0];
-            (cols[c], plan.col_min[c])
+            (cols[c], plan.col_min[c], plan.col_range[c])
         })
         .collect();
-    let cond_cols: Vec<(&[i32], i32, usize)> = var_cols[plan.n_series]
+    let cond_cols: Vec<(&[i32], i32, usize, usize)> = var_cols[plan.n_series]
         .iter()
-        .map(|&c| (cols[c], plan.col_min[c], plan.col_stride[c]))
+        .map(|&c| {
+            (
+                cols[c],
+                plan.col_min[c],
+                plan.col_stride[c],
+                plan.col_range[c],
+            )
+        })
         .collect();
     let var_stride = &plan.var_joint_stride;
     let marginal_off = &plan.marginal_off;
     let cond_range = plan.cond_range;
     let cond_joint_stride = plan.var_joint_stride[plan.n_series];
+    let check = plan.check_bounds;
 
     // Two-variable CMI/TE/CTE: the dominant shape. Hoist the two series slices
     // and unroll their loop; the condition group is short (1-2 columns).
     if plan.n_series == 2 {
-        let (c0, m0) = series[0];
-        let (c1, m1) = series[1];
+        let (c0, m0, r0) = series[0];
+        let (c1, m1, r1) = series[1];
         let (s0, s1) = (var_stride[0], var_stride[1]);
         let (o0, o1) = (marginal_off[0], marginal_off[1]);
         for t in 0..plan.n {
             let mut cond_code = 0usize;
-            for &(col, mn, st) in &cond_cols {
-                cond_code += (col[t] - mn) as usize * st;
+            for &(col, mn, st, range) in &cond_cols {
+                cond_code += indexed_code(col[t], mn, range, check)? * st;
             }
-            let x = (c0[t] - m0) as usize;
-            let y = (c1[t] - m1) as usize;
+            let x = indexed_code(c0[t], m0, r0, check)?;
+            let y = indexed_code(c1[t], m1, r1, check)?;
             joint[cond_code * cond_joint_stride + x * s0 + y * s1] += 1;
             marginal[o0 + x * cond_range + cond_code] += 1;
             marginal[o1 + y * cond_range + cond_code] += 1;
             cond[cond_code] += 1;
         }
         let global = finish_dense(plan, &marginal, &cond, &joint);
-        return (joint, marginal, cond, global);
+        return Some((joint, marginal, cond, global));
     }
 
     for t in 0..plan.n {
         let mut cond_code = 0usize;
-        for &(col, mn, st) in &cond_cols {
-            cond_code += (col[t] - mn) as usize * st;
+        for &(col, mn, st, range) in &cond_cols {
+            cond_code += indexed_code(col[t], mn, range, check)? * st;
         }
         let mut jidx = cond_code * cond_joint_stride;
-        for (i, &(col, mn)) in series.iter().enumerate() {
-            let code = (col[t] - mn) as usize;
+        for (i, &(col, mn, range)) in series.iter().enumerate() {
+            let code = indexed_code(col[t], mn, range, check)?;
             jidx += code * var_stride[i];
             marginal[marginal_off[i] + code * cond_range + cond_code] += 1;
         }
@@ -352,7 +394,7 @@ fn count_dense_flat(
     }
 
     let global = finish_dense(plan, &marginal, &cond, &joint);
-    (joint, marginal, cond, global)
+    Some((joint, marginal, cond, global))
 }
 
 /// Dense single pass for grouped (embedded) series variables.
@@ -361,22 +403,25 @@ fn count_dense_grouped(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>, f64) {
+) -> Option<DenseCountResult> {
     let mut joint = vec![0u32; plan.joint_len];
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
 
     let cond_cols = &var_cols[plan.n_series];
+    let check = plan.check_bounds;
     for t in 0..plan.n {
         let mut cond_code = 0usize;
         for &c in cond_cols {
-            cond_code += (cols[c][t] - plan.col_min[c]) as usize * plan.col_stride[c];
+            let part = indexed_code(cols[c][t], plan.col_min[c], plan.col_range[c], check)?;
+            cond_code += part * plan.col_stride[c];
         }
         let mut jidx = cond_code * plan.var_joint_stride[plan.n_series];
         for i in 0..plan.n_series {
             let mut code = 0usize;
             for &c in &var_cols[i] {
-                code += (cols[c][t] - plan.col_min[c]) as usize * plan.col_stride[c];
+                let part = indexed_code(cols[c][t], plan.col_min[c], plan.col_range[c], check)?;
+                code += part * plan.col_stride[c];
             }
             jidx += code * plan.var_joint_stride[i];
             marginal[plan.marginal_off[i] + code * plan.cond_range + cond_code] += 1;
@@ -386,7 +431,7 @@ fn count_dense_grouped(
     }
 
     let global = finish_dense(plan, &marginal, &cond, &joint);
-    (joint, marginal, cond, global)
+    Some((joint, marginal, cond, global))
 }
 
 /// Sparse single pass for the flat shape: the packed mixed-radix key is inserted
@@ -395,38 +440,46 @@ fn count_sparse_flat(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (FxHashMap<u64, u32>, Vec<u32>, Vec<u32>, f64) {
+) -> Option<SparseCountResult> {
     let mut joint: FxHashMap<u64, u32> = FxHashMap::default();
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
 
-    let series: Vec<(&[i32], i32)> = (0..plan.n_series)
+    let series: Vec<(&[i32], i32, usize)> = (0..plan.n_series)
         .map(|i| {
             let c = var_cols[i][0];
-            (cols[c], plan.col_min[c])
+            (cols[c], plan.col_min[c], plan.col_range[c])
         })
         .collect();
-    let cond_cols: Vec<(&[i32], i32, usize)> = var_cols[plan.n_series]
+    let cond_cols: Vec<(&[i32], i32, usize, usize)> = var_cols[plan.n_series]
         .iter()
-        .map(|&c| (cols[c], plan.col_min[c], plan.col_stride[c]))
+        .map(|&c| {
+            (
+                cols[c],
+                plan.col_min[c],
+                plan.col_stride[c],
+                plan.col_range[c],
+            )
+        })
         .collect();
     let var_stride = &plan.var_joint_stride;
     let marginal_off = &plan.marginal_off;
     let cond_range = plan.cond_range;
     let cond_joint_stride = plan.var_joint_stride[plan.n_series] as u64;
+    let check = plan.check_bounds;
 
     if plan.n_series == 2 {
-        let (c0, m0) = series[0];
-        let (c1, m1) = series[1];
+        let (c0, m0, r0) = series[0];
+        let (c1, m1, r1) = series[1];
         let (s0, s1) = (var_stride[0] as u64, var_stride[1] as u64);
         let (o0, o1) = (marginal_off[0], marginal_off[1]);
         for t in 0..plan.n {
             let mut cond_code = 0usize;
-            for &(col, mn, st) in &cond_cols {
-                cond_code += (col[t] - mn) as usize * st;
+            for &(col, mn, st, range) in &cond_cols {
+                cond_code += indexed_code(col[t], mn, range, check)? * st;
             }
-            let x = (c0[t] - m0) as usize;
-            let y = (c1[t] - m1) as usize;
+            let x = indexed_code(c0[t], m0, r0, check)?;
+            let y = indexed_code(c1[t], m1, r1, check)?;
             *joint
                 .entry(cond_code as u64 * cond_joint_stride + x as u64 * s0 + y as u64 * s1)
                 .or_insert(0) += 1;
@@ -435,17 +488,17 @@ fn count_sparse_flat(
             cond[cond_code] += 1;
         }
         let global = finish_sparse(plan, &marginal, &cond, &joint);
-        return (joint, marginal, cond, global);
+        return Some((joint, marginal, cond, global));
     }
 
     for t in 0..plan.n {
         let mut cond_code = 0usize;
-        for &(col, mn, st) in &cond_cols {
-            cond_code += (col[t] - mn) as usize * st;
+        for &(col, mn, st, range) in &cond_cols {
+            cond_code += indexed_code(col[t], mn, range, check)? * st;
         }
         let mut key = cond_code as u64 * cond_joint_stride;
-        for (i, &(col, mn)) in series.iter().enumerate() {
-            let code = (col[t] - mn) as usize;
+        for (i, &(col, mn, range)) in series.iter().enumerate() {
+            let code = indexed_code(col[t], mn, range, check)?;
             key += code as u64 * var_stride[i] as u64;
             marginal[marginal_off[i] + code * cond_range + cond_code] += 1;
         }
@@ -454,7 +507,7 @@ fn count_sparse_flat(
     }
 
     let global = finish_sparse(plan, &marginal, &cond, &joint);
-    (joint, marginal, cond, global)
+    Some((joint, marginal, cond, global))
 }
 
 /// Sparse single pass for grouped (embedded) series variables.
@@ -463,22 +516,25 @@ fn count_sparse_grouped(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (FxHashMap<u64, u32>, Vec<u32>, Vec<u32>, f64) {
+) -> Option<SparseCountResult> {
     let mut joint: FxHashMap<u64, u32> = FxHashMap::default();
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
 
     let cond_cols = &var_cols[plan.n_series];
+    let check = plan.check_bounds;
     for t in 0..plan.n {
         let mut cond_code = 0usize;
         for &c in cond_cols {
-            cond_code += (cols[c][t] - plan.col_min[c]) as usize * plan.col_stride[c];
+            let part = indexed_code(cols[c][t], plan.col_min[c], plan.col_range[c], check)?;
+            cond_code += part * plan.col_stride[c];
         }
         let mut key = cond_code as u64 * plan.var_joint_stride[plan.n_series] as u64;
         for i in 0..plan.n_series {
             let mut code = 0usize;
             for &c in &var_cols[i] {
-                code += (cols[c][t] - plan.col_min[c]) as usize * plan.col_stride[c];
+                let part = indexed_code(cols[c][t], plan.col_min[c], plan.col_range[c], check)?;
+                code += part * plan.col_stride[c];
             }
             key += code as u64 * plan.var_joint_stride[i] as u64;
             marginal[plan.marginal_off[i] + code * plan.cond_range + cond_code] += 1;
@@ -488,7 +544,7 @@ fn count_sparse_grouped(
     }
 
     let global = finish_sparse(plan, &marginal, &cond, &joint);
-    (joint, marginal, cond, global)
+    Some((joint, marginal, cond, global))
 }
 
 /// Dense sum: scan the joint cell-by-cell with nested loops (no per-cell
@@ -679,15 +735,16 @@ impl DenseCmi {
 
     /// Build from contiguous code columns and explicit variable groups. The last
     /// group of `var_cols` is the condition. When `alphabet` is given, every
-    /// column is assumed to hold values in `0..alphabet` and the min/max scan is
-    /// skipped.
+    /// column is validated against `0..alphabet` during the counting pass (no
+    /// extra scan); `None` is returned if any code is out of range, and the
+    /// caller falls back to the inferred/generic path.
     pub(crate) fn from_columns(
         cols: &[&[i32]],
         var_cols: &[Vec<usize>],
         alphabet: Option<usize>,
     ) -> Option<Self> {
         let plan = DensePlan::new(cols, var_cols, alphabet)?;
-        let (joint, marginal, cond, global) = count(cols, var_cols, &plan);
+        let (joint, marginal, cond, global) = count(cols, var_cols, &plan)?;
         let mut vals = Vec::with_capacity(cols.len() * plan.n);
         for c in cols {
             vals.extend_from_slice(c);
@@ -757,15 +814,15 @@ impl DenseCmi {
 
 /// Compute the direct CMI average without retaining any inputs.
 ///
-/// Returns `None` only when the marginal tables would be too large; the caller
-/// then falls back to the generic estimator.
+/// Returns `None` when the marginal tables would be too large or a declared
+/// alphabet is violated; the caller then falls back to the generic estimator.
 pub(crate) fn dense_cmi_global(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     alphabet: Option<usize>,
 ) -> Option<f64> {
     let plan = DensePlan::new(cols, var_cols, alphabet)?;
-    let (_, _, _, global) = count(cols, var_cols, &plan);
+    let (_, _, _, global) = count(cols, var_cols, &plan)?;
     Some(global)
 }
 
@@ -927,8 +984,13 @@ impl<'a> DenseCmiBuilder<'a> {
     }
 
     /// Declare a known per-column alphabet (`states`), skipping the min/max
-    /// scan. Every column must hold codes in `0..alphabet`; otherwise the
-    /// result is unspecified.
+    /// scan. Every column must hold codes in `0..alphabet`.
+    ///
+    /// Codes are validated against the declared range during the single
+    /// counting pass (no extra traversal). If any code is negative or
+    /// `>= alphabet` (or `alphabet == 0`), the builder **falls back** to the
+    /// inferred/generic path and still returns the correct value; it never
+    /// treats out-of-range codes as valid states or indexes out of bounds.
     pub fn with_alphabet(mut self, alphabet: usize) -> Self {
         self.alphabet = Some(alphabet);
         self
@@ -970,32 +1032,16 @@ impl<'a> DenseCmiBuilder<'a> {
     }
 
     fn reduce_group(&self, group: &[usize]) -> Array1<i32> {
-        let n = self.cols[group[0]].len();
-        let mut strides = Vec::with_capacity(group.len());
-        let mut mins = Vec::with_capacity(group.len());
-        let mut acc = 1i32;
-        for &c in group {
-            let col = &self.cols[c];
-            let (mn, mx) = match self.alphabet {
-                Some(k) => (0, k as i32 - 1),
-                None => (
-                    *col.iter().min().unwrap_or(&0),
-                    *col.iter().max().unwrap_or(&0),
-                ),
-            };
-            strides.push(acc);
-            mins.push(mn);
-            acc = acc.saturating_mul(mx - mn + 1);
-        }
-        let mut out = Array1::zeros(n);
-        for t in 0..n {
-            let mut code = 0i32;
-            for (j, &c) in group.iter().enumerate() {
-                code += (self.cols[c][t] - mins[j]).saturating_mul(strides[j]);
-            }
-            out[t] = code;
-        }
-        out
+        // Use the shared wide-label-safe joint reduction: it computes ranges in
+        // `i64`/`u128`, handles negative and sparse labels, and falls back to a
+        // hash-map tuple key when a mixed-radix table would overflow. This path
+        // also runs when a declared alphabet failed validation, so it never
+        // trusts `self.alphabet`.
+        let views: Vec<ArrayView1<i32>> = group
+            .iter()
+            .map(|&c| ArrayView1::from(&self.cols[c][..]))
+            .collect();
+        reduce_views_compact(&views)
     }
 }
 

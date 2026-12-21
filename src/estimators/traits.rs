@@ -74,19 +74,49 @@ pub trait GlobalValue {
 /// per-sample results. This is useful for detecting outliers, analyzing temporal dynamics
 /// in time series, or computing local MI for feature selection.
 ///
+/// Requesting local values neither changes the global value nor depends on
+/// whether [`GlobalValue::global_value`] was called before. Estimators whose
+/// construction retains no per-observation data (borrowed-slice, counts-based,
+/// or inherently global-only estimators) report `supports_local() == false` via
+/// [`OptionalLocalValues`]; prefer
+/// [`OptionalLocalValues::local_values_opt`] when support is not known
+/// statically.
+///
+/// The infallible `local_values()` method is only contractually valid for
+/// estimators that support locals. Borrowed-slice and counts-based
+/// constructions **panic** with an explanatory message if `local_values()` is
+/// called directly (including through [`global_from_local`](Self::global_from_local)),
+/// rather than returning a misleading empty array. Call
+/// [`OptionalLocalValues::supports_local`] first or use
+/// [`OptionalLocalValues::local_values_opt`] for a fallible result. Owned
+/// local-capable estimators keep returning their per-sample values as before.
+///
 /// ## See Also
 /// - [Local Mutual Information](crate::guide::mutual_information#local-mi) — Conceptual guide
 /// - [`GlobalValue`] — The aggregate measure
 pub trait LocalValues: GlobalValue {
     /// Compute and return the local values of the measure as an `Array1<f64>`.
+    ///
+    /// # Panics
+    ///
+    /// Borrowed-slice and counts-based constructions retain no per-sample
+    /// sequence and panic if this method is called directly. Use
+    /// [`OptionalLocalValues::local_values_opt`] or check
+    /// [`OptionalLocalValues::supports_local`] first.
     fn local_values(&self) -> Array1<f64>;
 
     /// Derive global_value as the mean of local values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if local values are unavailable/empty; check
+    /// [`OptionalLocalValues::supports_local`] before calling this helper on an
+    /// estimator whose local support is not statically known.
     fn global_from_local(&self) -> f64 {
         let local_vals = self.local_values();
-        local_vals
-            .mean()
-            .expect("Local values should not be empty.")
+        local_vals.mean().expect(
+            "Local values are unavailable or empty; check OptionalLocalValues::supports_local() first.",
+        )
     }
 }
 
@@ -100,6 +130,25 @@ pub trait LocalValues: GlobalValue {
 ///
 /// This trait provides a fallible way to request local values, allowing generic code to
 /// handle estimators that do not support them gracefully.
+///
+/// ## Global/Local Contract
+///
+/// Support is a property of the constructed estimator and does not change with
+/// call order:
+///
+/// - Calling [`GlobalValue::global_value`] first never disables local values;
+///   calling local extraction first never consumes or alters the global value.
+/// - Estimators that do not support locals report
+///   [`supports_local`](Self::supports_local) as `false` and return an explicit
+///   `Err` from [`local_values_opt`](Self::local_values_opt) in every call
+///   order, rather than an empty or partial array.
+/// - This includes inherently global-only approaches and every borrowed-slice,
+///   known-alphabet-borrowed, or counts-based (`DiscreteCounts`) construction:
+///   those constructors retain no per-observation sequence, so they are
+///   global-value-only even when the owned constructor supports locals. Use the
+///   owned constructor if local values are required.
+/// - Results are deterministic and repeatable; requesting the same value twice
+///   returns the same result.
 pub trait OptionalLocalValues {
     /// Returns true if the estimator instance supports local value extraction.
     fn supports_local(&self) -> bool;

@@ -130,6 +130,155 @@ impl DiscreteDataset {
         }
     }
 
+    /// Build a global-value-only dataset from a **borrowed** slice, retaining
+    /// only the support counts and probabilities (no owned copy of the raw
+    /// observations). Used by estimators whose formula needs counts or
+    /// probabilities rather than only the precomputed MLE entropy.
+    ///
+    /// `data` is left empty and `has_data` is false, so local values are
+    /// unavailable. As in [`Self::from_borrowed`], counts are computed in one
+    /// pass over the borrowed slice.
+    pub(crate) fn from_borrowed_histogram(data: &[i32]) -> Self {
+        Self::borrowed_histogram(data, true)
+    }
+
+    /// Like [`Self::from_borrowed_histogram`], but omits the probability map
+    /// for estimators whose formulas only read counts.
+    pub(crate) fn from_borrowed_histogram_without_dist(data: &[i32]) -> Self {
+        Self::borrowed_histogram(data, false)
+    }
+
+    fn borrowed_histogram(data: &[i32], include_dist: bool) -> Self {
+        let n = data.len();
+        Self::from_counts_only(count_frequencies_slice(data), n, include_dist)
+    }
+
+    /// Like [`Self::from_borrowed_histogram`] with a known alphabet
+    /// (`0..alphabet`): counts into a dense histogram in one pass and falls
+    /// back to the general borrowed histogram if any value lies outside
+    /// `0..alphabet` or the declared alphabet is implausibly large for the
+    /// input (guarded before any allocation).
+    pub(crate) fn from_borrowed_histogram_with_alphabet(data: &[i32], alphabet: usize) -> Self {
+        Self::borrowed_histogram_with_alphabet_impl(data, alphabet, true)
+    }
+
+    /// Like [`Self::from_borrowed_histogram_with_alphabet`], without the
+    /// probability map for estimators that only read counts.
+    pub(crate) fn from_borrowed_histogram_with_alphabet_without_dist(
+        data: &[i32],
+        alphabet: usize,
+    ) -> Self {
+        Self::borrowed_histogram_with_alphabet_impl(data, alphabet, false)
+    }
+
+    fn borrowed_histogram_with_alphabet_impl(
+        data: &[i32],
+        alphabet: usize,
+        include_dist: bool,
+    ) -> Self {
+        let n = data.len();
+        if !dense_alphabet_within_limit(alphabet, n) {
+            return Self::borrowed_histogram(data, include_dist);
+        }
+        let mut dense = vec![0usize; alphabet];
+        for &v in data {
+            if v < 0 {
+                return Self::borrowed_histogram(data, include_dist);
+            }
+            match dense.get_mut(v as usize) {
+                Some(c) => *c += 1,
+                None => return Self::borrowed_histogram(data, include_dist),
+            }
+        }
+        let nonzero = dense.iter().filter(|&&cnt| cnt != 0).count();
+        let mut counts = FxHashMap::with_capacity_and_hasher(nonzero, Default::default());
+        for (i, &cnt) in dense.iter().enumerate() {
+            if cnt != 0 {
+                counts.insert(i as i32, cnt);
+            }
+        }
+        Self::from_counts_only(counts, n, include_dist)
+    }
+
+    /// Build a global-value-only dataset from validated support labels and
+    /// positive counts. No raw observations are retained (`has_data` is false).
+    pub(crate) fn from_labeled_counts(labels: &[i32], counts: &[usize], n: usize) -> Self {
+        Self::labeled_counts(labels, counts, n, true)
+    }
+
+    /// Like [`Self::from_labeled_counts`], without the probability map for
+    /// estimators that only read counts.
+    pub(crate) fn from_labeled_counts_without_dist(
+        labels: &[i32],
+        counts: &[usize],
+        n: usize,
+    ) -> Self {
+        Self::labeled_counts(labels, counts, n, false)
+    }
+
+    fn labeled_counts(labels: &[i32], counts: &[usize], n: usize, include_dist: bool) -> Self {
+        let k = labels.len();
+        let n_f = n as f64;
+        let mut count_map = FxHashMap::with_capacity_and_hasher(k, Default::default());
+        let mut dist = if include_dist {
+            FxHashMap::with_capacity_and_hasher(k, Default::default())
+        } else {
+            FxHashMap::default()
+        };
+        for (&label, &cnt) in labels.iter().zip(counts.iter()) {
+            debug_assert_ne!(cnt, 0, "validated counts are positive");
+            count_map.insert(label, cnt);
+            if include_dist {
+                dist.insert(label, cnt as f64 / n_f);
+            }
+        }
+        Self {
+            data: Array1::zeros(0),
+            counts: count_map,
+            n,
+            k,
+            dist,
+            has_data: false,
+            entropy: None,
+            dense: None,
+        }
+    }
+
+    fn from_counts_only(counts: FxHashMap<i32, usize>, n: usize, include_dist: bool) -> Self {
+        let k = counts.len();
+        let n_f = n as f64;
+        let mut dist = if include_dist {
+            FxHashMap::with_capacity_and_hasher(k, Default::default())
+        } else {
+            FxHashMap::default()
+        };
+        if include_dist {
+            for (val, cnt) in counts.iter() {
+                dist.insert(*val, *cnt as f64 / n_f);
+            }
+        }
+        Self {
+            data: Array1::zeros(0),
+            counts,
+            n,
+            k,
+            dist,
+            has_data: false,
+            entropy: None,
+            dense: None,
+        }
+    }
+
+    /// Panic with an explanatory message when a direct `local_values()` call is
+    /// made on a borrowed/counts dataset that retains no per-sample sequence.
+    pub(crate) fn require_local_data(&self, estimator: &str) {
+        if !self.has_data {
+            panic!(
+                "local values are unavailable for {estimator} built from a borrowed slice or precomputed counts; use owned data or OptionalLocalValues::local_values_opt()"
+            );
+        }
+    }
+
     /// Map each sample to its probability using the cached distribution dictionary
     pub fn map_probs(&self) -> Array1<f64> {
         if !self.has_data {
@@ -138,22 +287,27 @@ impl DiscreteDataset {
         self.data.mapv(|v| self.dist[&v])
     }
 
-    /// Like [`Self::from_borrowed`], but with a known alphabet: the counts go
-    /// into a dense histogram of size `alphabet` in a **single pass** (no
+    /// Borrowed, global-value-only variant with a **known alphabet** (`0..alphabet`):
+    /// counts into a dense histogram of size `alphabet` in a **single pass** (no
     /// min/max scan), and the entropy is computed eagerly. Falls back to
-    /// [`Self::from_borrowed`] if a value lies outside `0..alphabet`.
+    /// [`Self::from_borrowed`] if a value lies outside `0..alphabet` or the
+    /// declared alphabet is implausibly large for the input (guarded before any
+    /// allocation).
     ///
     /// Codes must be 0-based; this is the fast path the discrete benchmarks use.
     pub fn from_borrowed_with_alphabet(data: &[i32], alphabet: usize) -> Self {
         let n = data.len();
-        if alphabet == 0 || n == 0 {
+        if !dense_alphabet_within_limit(alphabet, n) {
             return Self::from_borrowed(data);
         }
         let mut counts = vec![0u32; alphabet];
         for &v in data {
+            if v < 0 {
+                return Self::from_borrowed(data);
+            }
             match counts.get_mut(v as usize) {
                 Some(c) => *c += 1,
-                // Negative values wrap to a huge index; out-of-alphabet too.
+                // Out-of-alphabet value.
                 None => return Self::from_borrowed(data),
             }
         }
@@ -193,6 +347,22 @@ impl DiscreteDataset {
         }
         self.dist.clone()
     }
+}
+
+/// Largest dense alphabet table we allocate for the declared-alphabet borrowed
+/// constructors. Larger caller-supplied alphabets fall back to the general
+/// borrowed histogram path instead of attempting a huge allocation.
+const MAX_DENSE_ALPHABET: usize = 1 << 20;
+
+/// Whether a declared alphabet is safe to materialise densely for `n` samples:
+/// reject empty alphabets and implausibly large tables (both an absolute cap
+/// and a size relative to the input).
+fn dense_alphabet_within_limit(alphabet: usize, n: usize) -> bool {
+    if alphabet == 0 || n == 0 {
+        return false;
+    }
+    let relative_cap = n.saturating_mul(16).max(4096);
+    alphabet <= MAX_DENSE_ALPHABET && alphabet <= relative_cap
 }
 
 /// Build a dense histogram `(min_value, counts)` for a non-negative value range
@@ -583,6 +753,66 @@ mod tests {
                 .sum();
             assert!((h - h_owned).abs() < 1e-12, "{h} vs {h_owned}");
         }
+    }
+
+    #[rstest]
+    #[case(usize::MAX)]
+    #[case(1usize << 40)]
+    #[case(1 << 20)]
+    #[case(0)]
+    fn dense_alphabet_guard_falls_back_without_large_allocation(#[case] alphabet: usize) {
+        let data = vec![0, 2, 1, 2, 0];
+        assert!(!dense_alphabet_within_limit(alphabet, data.len()));
+
+        let mle = DiscreteDataset::from_borrowed_with_alphabet(&data, alphabet);
+        assert_eq!(mle.n, data.len());
+        assert_eq!(mle.k, 3);
+        if let Some((_, dense)) = &mle.dense {
+            assert!(dense.len() <= 3, "fallback allocated oversized histogram");
+        }
+
+        for ds in [
+            DiscreteDataset::from_borrowed_histogram_with_alphabet(&data, alphabet),
+            DiscreteDataset::from_borrowed_histogram_with_alphabet_without_dist(&data, alphabet),
+        ] {
+            assert_eq!(ds.n, data.len());
+            assert_eq!(ds.k, 3);
+            assert_eq!(ds.counts.len(), 3);
+            assert!(!ds.has_data);
+        }
+    }
+
+    #[rstest]
+    #[case(vec![0, 2, 2, 0, 2, 0], 10)]
+    #[case(vec![0, 1, 2, 1, 0], 2048)]
+    fn declared_alphabet_within_limit_preserves_observed_support(
+        #[case] data: Vec<i32>,
+        #[case] alphabet: usize,
+    ) {
+        assert!(dense_alphabet_within_limit(alphabet, data.len()));
+        let owned = DiscreteDataset::from_data(Array1::from(data.clone()));
+        let mle = DiscreteDataset::from_borrowed_with_alphabet(&data, alphabet);
+        assert_eq!(mle.k, owned.k);
+        assert_eq!(mle.n, owned.n);
+        let hist = DiscreteDataset::from_borrowed_histogram_with_alphabet(&data, alphabet);
+        assert_eq!(hist.k, owned.k);
+        assert_eq!(hist.prob_map(), owned.prob_map());
+    }
+
+    #[test]
+    fn labeled_counts_can_omit_dist() {
+        let labels = [-1, 4, 9];
+        let counts = [2usize, 1, 3];
+        let with_dist = DiscreteDataset::from_labeled_counts(&labels, &counts, 6);
+        assert_eq!(with_dist.dist.len(), 3);
+        assert!(!with_dist.has_data);
+
+        let without_dist = DiscreteDataset::from_labeled_counts_without_dist(&labels, &counts, 6);
+        assert!(without_dist.dist.is_empty());
+        assert_eq!(without_dist.counts.len(), 3);
+        assert_eq!(without_dist.n, 6);
+        assert_eq!(without_dist.k, 3);
+        assert!(!without_dist.has_data);
     }
 
     #[test]

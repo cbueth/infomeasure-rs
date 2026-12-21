@@ -3,6 +3,7 @@ use crate::estimators::doc_macros::doc_snippets;
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{GlobalValue, JointEntropy, LocalValues, OptionalLocalValues};
@@ -68,8 +69,7 @@ impl crate::estimators::approaches::discrete::ResampleData for NsbEntropy {
 }
 
 impl NsbEntropy {
-    pub fn new(data: Array1<i32>, k_override: Option<usize>) -> Self {
-        let dataset = DiscreteDataset::from_data(data);
+    fn from_dataset(dataset: DiscreteDataset, k_override: Option<usize>) -> Self {
         let hist = count_histogram(dataset.counts.values().copied());
         Self {
             dataset,
@@ -77,6 +77,45 @@ impl NsbEntropy {
             tol: 1e-9,
             hist,
         }
+    }
+
+    pub fn new(data: Array1<i32>, k_override: Option<usize>) -> Self {
+        let dataset = DiscreteDataset::from_data(data);
+        Self::from_dataset(dataset, k_override)
+    }
+
+    /// Borrowed, global-value-only variant of [`NsbEntropy::new`] that avoids
+    /// an N-copy of the observations.
+    pub fn from_slice(data: &[i32], k_override: Option<usize>) -> Self {
+        Self::from_dataset(
+            DiscreteDataset::from_borrowed_histogram_without_dist(data),
+            k_override,
+        )
+    }
+
+    /// Borrowed, global-value-only variant with a known alphabet (`0..alphabet`);
+    /// falls back to the general borrowed histogram if a code is out of range.
+    pub fn from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+        k_override: Option<usize>,
+    ) -> Self {
+        Self::from_dataset(
+            DiscreteDataset::from_borrowed_histogram_with_alphabet_without_dist(data, alphabet),
+            k_override,
+        )
+    }
+
+    /// Global-value-only construction from validated support labels and counts.
+    pub fn from_counts(counts: &DiscreteCounts, k_override: Option<usize>) -> Self {
+        Self::from_dataset(
+            DiscreteDataset::from_labeled_counts_without_dist(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+            k_override,
+        )
     }
 
     fn neg_log_rho(&self, beta: f64, k: usize, n: usize) -> f64 {
@@ -416,6 +455,7 @@ fn adaptive_gk15_dual<F: Fn(f64) -> (f64, f64)>(
 
 impl LocalValues for NsbEntropy {
     fn local_values(&self) -> Array1<f64> {
+        self.dataset.require_local_data("NSB");
         Array1::zeros(0)
     }
 }

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ndarray::{Array1, Array2};
 use statrs::function::gamma::digamma;
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{GlobalValue, JointEntropy, LocalValues, OptionalLocalValues};
@@ -76,6 +77,55 @@ impl AnsbEntropy {
         }
     }
 
+    /// Borrowed, global-value-only variant of [`AnsbEntropy::new`] that avoids
+    /// an N-copy of the observations, preserving `k_override` and
+    /// `undersampled_threshold`.
+    pub fn from_slice(
+        data: &[i32],
+        k_override: Option<usize>,
+        undersampled_threshold: f64,
+    ) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_without_dist(data),
+            k_override,
+            undersampled_threshold,
+        }
+    }
+
+    /// Borrowed, global-value-only variant with a known alphabet (`0..alphabet`);
+    /// falls back to the general borrowed histogram if a code is out of range.
+    pub fn from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+        k_override: Option<usize>,
+        undersampled_threshold: f64,
+    ) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_with_alphabet_without_dist(
+                data, alphabet,
+            ),
+            k_override,
+            undersampled_threshold,
+        }
+    }
+
+    /// Global-value-only construction from validated support labels and counts.
+    pub fn from_counts(
+        counts: &DiscreteCounts,
+        k_override: Option<usize>,
+        undersampled_threshold: f64,
+    ) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_labeled_counts_without_dist(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+            k_override,
+            undersampled_threshold,
+        }
+    }
+
     /// Build a vector of AnsbEntropy estimators, one per row of a 2D array.
     pub fn from_rows(
         data: Array2<i32>,
@@ -136,6 +186,7 @@ impl GlobalValue for AnsbEntropy {
 
 impl LocalValues for AnsbEntropy {
     fn local_values(&self) -> Array1<f64> {
+        self.dataset.require_local_data("ANSB");
         Array1::zeros(0)
     }
 }
