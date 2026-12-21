@@ -93,6 +93,41 @@
 //! TE, CTE) — see
 //! [Performance Benchmarks](crate::guide::benchmarks#dense-direct-paths-and-the-known-alphabet-builder).
 //!
+//! ## Borrowed, Known-Alphabet and Counts-Based Construction
+//!
+//! Every discrete entropy estimator has borrowed-slice constructors
+//! (`from_slice` / `from_slice_with_alphabet` on the estimator type, and
+//! `new_*_from_slice` / `new_*_from_slice_with_alphabet` on [`Entropy`]) that
+//! avoid copying the raw observation sequence. They preserve the estimator's
+//! parameters (Bayes `alpha` / `k_override`, ANSB `k_override` / threshold,
+//! NSB `k_override`).
+//!
+//! If the caller has already factorized labels and counted observations, build
+//! a validated [`DiscreteCounts`](crate::estimators::approaches::discrete::DiscreteCounts)
+//! once and pass it to `from_counts` / `new_*_from_counts`:
+//!
+//! ```rust
+//! use infomeasure::estimators::approaches::discrete::DiscreteCounts;
+//! use infomeasure::estimators::entropy::{Entropy, GlobalValue};
+//! use infomeasure::estimators::traits::OptionalLocalValues;
+//!
+//! let counts = DiscreteCounts::try_new(&[-3, 7], &[3, 1]).unwrap();
+//! let est = Entropy::new_discrete_from_counts(&counts);
+//! assert!(!est.supports_local()); // no per-sample sequence retained
+//! assert!(est.local_values_opt().is_err());
+//! assert!(est.global_value() > 0.0);
+//! ```
+//!
+//! Borrowed, known-alphabet and counts-based constructions are
+//! **global-value-only**: [`OptionalLocalValues::supports_local`] is `false`
+//! and [`OptionalLocalValues::local_values_opt`] returns an error (owned
+//! constructors keep their previous local-value behaviour). Global and local
+//! requests do not mutate the estimator, so call order never changes which
+//! results are available. See
+//! [`OptionalLocalValues`](crate::estimators::traits::OptionalLocalValues).
+//!
+//! [`DiscreteCounts`]: crate::estimators::approaches::discrete::DiscreteCounts
+//!
 //! See the [Estimator Selection Guide](crate::guide::estimator_selection) for detailed recommendations.
 //!
 //! ## See Also

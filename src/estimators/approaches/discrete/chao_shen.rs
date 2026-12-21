@@ -5,6 +5,7 @@ use crate::estimators::doc_macros::doc_snippets;
 
 use ndarray::{Array1, Array2};
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{GlobalValue, JointEntropy, OptionalLocalValues};
@@ -45,6 +46,33 @@ impl ChaoShenEntropy {
     pub fn new(data: Array1<i32>) -> Self {
         let dataset = DiscreteDataset::from_data(data);
         Self { dataset }
+    }
+
+    /// Borrowed, global-value-only variant of [`ChaoShenEntropy::new`] that
+    /// avoids an N-copy of the observations.
+    pub fn from_slice(data: &[i32]) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram(data),
+        }
+    }
+
+    /// Borrowed, global-value-only variant with a known alphabet (`0..alphabet`);
+    /// falls back to the general borrowed histogram if a code is out of range.
+    pub fn from_slice_with_alphabet(data: &[i32], alphabet: usize) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_with_alphabet(data, alphabet),
+        }
+    }
+
+    /// Global-value-only construction from validated support labels and counts.
+    pub fn from_counts(counts: &DiscreteCounts) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_labeled_counts(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+        }
     }
 
     /// Build a vector of ChaoShenEntropy estimators, one per row of a 2D array.

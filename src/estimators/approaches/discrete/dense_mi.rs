@@ -11,7 +11,9 @@
 //!
 //! See [`DenseCmiBuilder`](super::DenseCmiBuilder) for the timing-optimised
 //! builder pattern shared by both measures: [`DenseMiBuilder::with_alphabet`]
-//! skips the min/max scan and [`DenseMiBuilder::global_only`] retains no inputs.
+//! skips the min/max scan by validating a declared alphabet during the single
+//! counting pass (falling back to the inferred path on invalid codes), and
+//! [`DenseMiBuilder::global_only`] retains no inputs.
 //!
 //! [`DiscreteMutualInformation`]: super::DiscreteMutualInformation
 
@@ -41,6 +43,9 @@ struct DenseMiPlan {
     marginal_off: [usize; MAX_DENSE_VARS],
     joint_len: usize,
     marginal_len: usize,
+    /// True when the alphabet was declared by the caller rather than inferred;
+    /// the counting pass validates each code against `var_range`.
+    check_bounds: bool,
 }
 
 impl DenseMiPlan {
@@ -57,6 +62,7 @@ impl DenseMiPlan {
         let mut var_range = [0usize; MAX_DENSE_VARS];
         for (i, col) in cols.iter().enumerate() {
             let (mn, rng) = match alphabet {
+                Some(0) => return None,
                 Some(k) => (0i32, k),
                 None => {
                     let (mn, mx) = col
@@ -103,6 +109,7 @@ impl DenseMiPlan {
             marginal_off,
             joint_len,
             marginal_len,
+            check_bounds: alphabet.is_some(),
         })
     }
 }
@@ -114,9 +121,10 @@ struct DenseMiCounts {
 }
 
 /// One fused pass: mixed-radix joint code and per-variable marginal counts,
-/// then `Σ H(Xi) − H(X1, …, Xn)` over the dense cells.
+/// then `Σ H(Xi) − H(X1, …, Xn)` over the dense cells. Returns `None` if a
+/// declared alphabet is violated by an input code.
 #[allow(clippy::needless_range_loop)]
-fn count_mi(cols: &[&[i32]], plan: &DenseMiPlan) -> DenseMiCounts {
+fn count_mi(cols: &[&[i32]], plan: &DenseMiPlan) -> Option<DenseMiCounts> {
     let mut joint = vec![0u32; plan.joint_len];
     let mut marginal = vec![0u32; plan.marginal_len];
 
@@ -124,20 +132,39 @@ fn count_mi(cols: &[&[i32]], plan: &DenseMiPlan) -> DenseMiCounts {
     if plan.n_vars == 2 {
         let (c0, c1) = (cols[0], cols[1]);
         let (m0, m1) = (plan.col_min[0], plan.col_min[1]);
+        let (r0, r1) = (plan.var_range[0], plan.var_range[1]);
         let (o0, o1) = (plan.marginal_off[0], plan.marginal_off[1]);
         let s1 = plan.var_joint_stride[1];
-        for t in 0..plan.n {
-            let x = (c0[t] - m0) as usize;
-            let y = (c1[t] - m1) as usize;
-            joint[x + y * s1] += 1;
-            marginal[o0 + x] += 1;
-            marginal[o1 + y] += 1;
+        if plan.check_bounds {
+            for t in 0..plan.n {
+                let x = c0[t] - m0;
+                let y = c1[t] - m1;
+                if x < 0 || x as usize >= r0 || y < 0 || y as usize >= r1 {
+                    return None;
+                }
+                let (x, y) = (x as usize, y as usize);
+                joint[x + y * s1] += 1;
+                marginal[o0 + x] += 1;
+                marginal[o1 + y] += 1;
+            }
+        } else {
+            for t in 0..plan.n {
+                let x = (c0[t] - m0) as usize;
+                let y = (c1[t] - m1) as usize;
+                joint[x + y * s1] += 1;
+                marginal[o0 + x] += 1;
+                marginal[o1 + y] += 1;
+            }
         }
     } else {
         for t in 0..plan.n {
             let mut jidx = 0usize;
             for i in 0..plan.n_vars {
-                let code = (cols[i][t] - plan.col_min[i]) as usize;
+                let code = cols[i][t] - plan.col_min[i];
+                if plan.check_bounds && (code < 0 || code as usize >= plan.var_range[i]) {
+                    return None;
+                }
+                let code = code as usize;
                 jidx += code * plan.var_joint_stride[i];
                 marginal[plan.marginal_off[i] + code] += 1;
             }
@@ -162,11 +189,11 @@ fn count_mi(cols: &[&[i32]], plan: &DenseMiPlan) -> DenseMiCounts {
         h_marginals += entropy(&marginal[off..off + plan.var_range[i]]);
     }
     let global = h_marginals - entropy(&joint);
-    DenseMiCounts {
+    Some(DenseMiCounts {
         joint,
         marginal,
         global,
-    }
+    })
 }
 
 /// Dense direct discrete mutual information state (retains inputs for local
@@ -204,7 +231,7 @@ impl DenseMi {
 
     pub(crate) fn from_columns(cols: &[&[i32]], alphabet: Option<usize>) -> Option<Self> {
         let plan = DenseMiPlan::new(cols, alphabet)?;
-        let counts = count_mi(cols, &plan);
+        let counts = count_mi(cols, &plan)?;
         let mut vals = Vec::with_capacity(cols.len() * plan.n);
         for c in cols {
             vals.extend_from_slice(c);
@@ -256,8 +283,8 @@ impl DenseMi {
 /// Integer counts are identical to the general path and `H(joint)` is summed in
 /// the same order, so the value is bit-for-bit the same; the hot loop does one
 /// indexed increment per sample instead of three, and no separate data pass is
-/// needed for the marginals.
-fn count_mi_bivariate_global(cols: &[&[i32]], plan: &DenseMiPlan) -> f64 {
+/// needed for the marginals. Returns `None` if a declared alphabet is violated.
+fn count_mi_bivariate_global(cols: &[&[i32]], plan: &DenseMiPlan) -> Option<f64> {
     let (c0, c1) = (cols[0], cols[1]);
     let (m0, m1) = (plan.col_min[0], plan.col_min[1]);
     let k0 = plan.var_range[0];
@@ -269,7 +296,16 @@ fn count_mi_bivariate_global(cols: &[&[i32]], plan: &DenseMiPlan) -> f64 {
     // two slices lets the compiler drop the per-element bounds checks on the
     // inputs; the joint index is still checked.
     let mut joint = vec![0u32; plan.joint_len];
-    if m0 == 0 && m1 == 0 {
+    if plan.check_bounds {
+        for (&a, &b) in c0.iter().zip(c1.iter()) {
+            let x = a - m0;
+            let y = b - m1;
+            if x < 0 || x as usize >= k0 || y < 0 || y as usize >= k1 {
+                return None;
+            }
+            joint[x as usize + y as usize * stride] += 1;
+        }
+    } else if m0 == 0 && m1 == 0 {
         for (&a, &b) in c0.iter().zip(c1.iter()) {
             joint[a as usize + b as usize * stride] += 1;
         }
@@ -309,16 +345,16 @@ fn count_mi_bivariate_global(cols: &[&[i32]], plan: &DenseMiPlan) -> f64 {
         }
         h
     };
-    entropy(&marginal[..k0]) + entropy(&marginal[k0..]) - h_joint
+    Some(entropy(&marginal[..k0]) + entropy(&marginal[k0..]) - h_joint)
 }
 
 /// Dense direct MI average without retaining inputs.
 pub(crate) fn dense_mi_global(cols: &[&[i32]], alphabet: Option<usize>) -> Option<f64> {
     let plan = DenseMiPlan::new(cols, alphabet)?;
     Some(if plan.n_vars == 2 {
-        count_mi_bivariate_global(cols, &plan)
+        count_mi_bivariate_global(cols, &plan)?
     } else {
-        count_mi(cols, &plan).global
+        count_mi(cols, &plan)?.global
     })
 }
 
@@ -347,6 +383,13 @@ impl<'a> DenseMiBuilder<'a> {
 
     /// Declare a known per-column alphabet (`states`), skipping the min/max
     /// scan. Every column must hold codes in `0..alphabet`.
+    ///
+    /// Codes are validated against the declared range during the single
+    /// counting pass (no extra traversal). If any code is negative or
+    /// `>= alphabet` (or `alphabet == 0`), the builder **falls back** to the
+    /// inferred-alphabet/generic path and still returns the correct value; it
+    /// never treats out-of-range codes as valid states or indexes out of
+    /// bounds.
     pub fn with_alphabet(mut self, alphabet: usize) -> Self {
         self.alphabet = Some(alphabet);
         self

@@ -5,6 +5,7 @@ use crate::estimators::doc_macros::doc_snippets;
 
 use ndarray::{Array1, Array2};
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{GlobalValue, JointEntropy, LocalValues, OptionalLocalValues};
@@ -42,6 +43,35 @@ impl BonachelaEntropy {
         Self { dataset }
     }
 
+    /// Borrowed, global-value-only variant of [`BonachelaEntropy::new`] that
+    /// avoids an N-copy of the observations.
+    pub fn from_slice(data: &[i32]) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_without_dist(data),
+        }
+    }
+
+    /// Borrowed, global-value-only variant with a known alphabet (`0..alphabet`);
+    /// falls back to the general borrowed histogram if a code is out of range.
+    pub fn from_slice_with_alphabet(data: &[i32], alphabet: usize) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_with_alphabet_without_dist(
+                data, alphabet,
+            ),
+        }
+    }
+
+    /// Global-value-only construction from validated support labels and counts.
+    pub fn from_counts(counts: &DiscreteCounts) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_labeled_counts_without_dist(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+        }
+    }
+
     /// Build a vector of BonachelaEntropy estimators, one per row of a 2D array.
     pub fn from_rows(data: Array2<i32>) -> Vec<Self> {
         rows_as_vec(data).into_iter().map(Self::new).collect()
@@ -74,6 +104,7 @@ impl GlobalValue for BonachelaEntropy {
 
 impl LocalValues for BonachelaEntropy {
     fn local_values(&self) -> Array1<f64> {
+        self.dataset.require_local_data("Bonachela");
         Array1::zeros(0)
     }
 }

@@ -3,6 +3,7 @@ use crate::estimators::doc_macros::doc_snippets;
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{
@@ -46,6 +47,38 @@ impl ShrinkEntropy {
     pub fn new(data: Array1<i32>) -> Self {
         let dataset = DiscreteDataset::from_data(data);
         Self { dataset }
+    }
+
+    /// Borrowed, global-value-only variant of [`ShrinkEntropy::new`] that
+    /// avoids an N-copy of the observations. Local values are unavailable on
+    /// the result.
+    pub fn from_slice(data: &[i32]) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_without_dist(data),
+        }
+    }
+
+    /// Borrowed, global-value-only variant with a known alphabet (`0..alphabet`);
+    /// falls back to the general borrowed histogram if a code is out of range.
+    /// Local values are unavailable on the result.
+    pub fn from_slice_with_alphabet(data: &[i32], alphabet: usize) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_with_alphabet_without_dist(
+                data, alphabet,
+            ),
+        }
+    }
+
+    /// Global-value-only construction from validated support labels and counts.
+    /// Local values are unavailable on the result.
+    pub fn from_counts(counts: &DiscreteCounts) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_labeled_counts_without_dist(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+        }
     }
 
     /// Build a vector of ShrinkEntropy estimators, one per row of a 2D array.
@@ -116,6 +149,7 @@ impl GlobalValue for ShrinkEntropy {
 
 impl LocalValues for ShrinkEntropy {
     fn local_values(&self) -> Array1<f64> {
+        self.dataset.require_local_data("Shrink");
         let dist_shrink = self.shrink_probs();
         // Local = -ln p_shrink(x)
         self.dataset.data.mapv(|v| -dist_shrink[&v].ln())
@@ -138,9 +172,14 @@ impl JointEntropy for ShrinkEntropy {
 
 impl OptionalLocalValues for ShrinkEntropy {
     fn supports_local(&self) -> bool {
-        true
+        self.dataset.has_data
     }
     fn local_values_opt(&self) -> Result<Array1<f64>, &'static str> {
+        if !self.dataset.has_data {
+            return Err(
+                "local values need owned data; built from a borrowed slice or precomputed counts",
+            );
+        }
         Ok(self.local_values())
     }
 }

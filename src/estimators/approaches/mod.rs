@@ -63,6 +63,7 @@ pub use discrete::bayes::BayesEntropy;
 pub use discrete::bonachela::BonachelaEntropy;
 pub use discrete::chao_shen::ChaoShenEntropy;
 pub use discrete::chao_wang_jost::ChaoWangJostEntropy;
+pub use discrete::counts::{DiscreteCounts, DiscreteCountsError};
 pub use discrete::grassberger::GrassbergerEntropy;
 pub use discrete::miller_madow::MillerMadowEntropy;
 pub use discrete::mle::DiscreteEntropy;
