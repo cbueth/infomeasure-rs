@@ -16,24 +16,23 @@ keywords = ["entropy", "information-theory", "mutual-information", "information-
 categories = ["mathematics", "science"]
 
 [dependencies]
-ndarray = ">=0.17" # For numerical computations
+ndarray = "0.17" # For numerical computations
 kiddo = "6.0.1"
-plotters = ">=0.3.7"
-wgpu = ">=28"
-pollster = ">=0.3"  # For blocking on async operations
-futures-intrusive = ">=0.5"  # For oneshot channel
-bytemuck = { version = ">=1.14", features = ["derive"] }  # For casting between byte slices and typed slices
-statrs = ">=0.16"  # For special functions (digamma)
-ndarray-stats = ">=0.7.0"  # covariance matrix
-ndarray-linalg = { version = ">=0.18.1", features = ["openblas-static"] }  # .cholesky
-rustc-hash = ">=1.1"  # Fast non-cryptographic hashing for HashMap hot paths
-rayon = { version = ">=1.10", optional = true }  # CPU data-parallel loops (feature "parallel")
-rand = { version = ">=0.8", features = ["small_rng"] }
-rand_distr = ">=0.4"
+wgpu = { version = "28", optional = true }
+pollster = { version = "0.4", optional = true }  # For blocking on async operations
+futures-intrusive = { version = "0.5", optional = true }  # For oneshot channel
+bytemuck = { version = "1.14", optional = true, features = ["derive"] }  # For casting between byte slices and typed slices
+statrs = "0.18"  # For special functions (digamma)
+ndarray-stats = "0.7.0"  # covariance matrix
+ndarray-linalg = { version = "0.18.1", features = ["openblas-static"] }  # .cholesky
+rustc-hash = "1.1"  # Fast non-cryptographic hashing for HashMap hot paths
+rayon = { version = "1.10", optional = true }  # CPU data-parallel loops (feature "parallel")
+rand = { version = "0.8", features = ["small_rng"] }
+rand_distr = "0.4"
 
 [features]
 default = []
-gpu = []
+gpu = ["dep:wgpu", "dep:pollster", "dep:futures-intrusive", "dep:bytemuck"]
 # Opt-in CPU parallelism (rayon) for query-parallel estimator loops. Off by
 # default, mirroring the `gpu` accelerator flag: enable it for GPU-less builds
 # or where the GPU tier does not apply. See the `parallel` entry in the crate
@@ -52,8 +51,9 @@ debug = true
 
 
 [dev-dependencies]
-rstest = "0.26.1"  # For fixture-based testint
-rayon = ">=1.10"   # Fixed-size thread pool for the `parallel` bench variants
+rstest = "0.26.1"  # For fixture-based testing
+rayon = "1.10"     # Fixed-size thread pool for the `parallel` bench variants
+plotters = "0.3.7"
 serde_json = "1.0" # For JSON interop in Python parity tests
 validation = { path = "./tests/validation_crate" }  # Local validation module for Python compatibility testing
 rand = "0.8"      # For random number generation in tests
