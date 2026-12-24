@@ -29,6 +29,12 @@
 //! Cross-entropy is available via the [`CrossEntropy`](crate::estimators::traits::CrossEntropy) trait.
 //! It is supported by:
 //!
+//! - Discrete [`DiscreteEntropy`](crate::estimators::approaches::discrete::mle::DiscreteEntropy)
+//!   (MLE), [`MillerMadowEntropy`](crate::estimators::approaches::discrete::miller_madow::MillerMadowEntropy),
+//!   and [`BayesEntropy`](crate::estimators::approaches::discrete::bayes::BayesEntropy),
+//!   including their borrowed and
+//!   [`DiscreteCounts`](crate::estimators::approaches::discrete::DiscreteCounts)-based
+//!   global-only constructors
 //! - [`RenyiEntropy`](crate::estimators::approaches::expfam::renyi::RenyiEntropy)
 //! - [`TsallisEntropy`](crate::estimators::approaches::expfam::tsallis::TsallisEntropy)
 //! - [`OrdinalEntropy`](crate::estimators::approaches::ordinal::ordinal_estimator::OrdinalEntropy)

@@ -103,8 +103,11 @@
 //! [`DenseMiBuilder`](crate::estimators::approaches::discrete::DenseMiBuilder)
 //! and
 //! [`DenseCmiBuilder`](crate::estimators::approaches::discrete::DenseCmiBuilder)
-//! (also used by the TE/CTE builders) borrow the raw code columns, skip the scan
-//! with `with_alphabet`, and drop the retained inputs with `global_only`:
+//! (also used by the TE/CTE builders) borrow the raw code columns, skip the
+//! min/max scan with `with_alphabet` (the declared range is validated in a
+//! branchless pass up front; invalid codes fall back to the inferred path, and
+//! the dense flat counting loop carries no per-code bounds branch), and drop
+//! the retained inputs with `global_only`:
 //!
 //! ```rust
 //! use infomeasure::estimators::entropy::GlobalValue;
@@ -112,7 +115,8 @@
 //!
 //! let x = [0, 0, 1, 1, 0, 1, 0, 1];
 //! let y = [0, 1, 0, 1, 1, 0, 1, 0];
-//! // `with_alphabet` requires codes in `0..alphabet`.
+//! // `with_alphabet` validates that codes lie in `0..alphabet` and falls back
+//! // to the inferred path if they do not.
 //! let mi = MutualInformation::mi_discrete_mle(&[&x, &y])
 //!     .with_alphabet(2)
 //!     .global_only()

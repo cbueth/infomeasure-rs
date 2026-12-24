@@ -196,8 +196,10 @@
 //! is the timing-optimised counterpart of
 //! [`new_discrete_mle`](crate::estimators::transfer_entropy::TransferEntropy::new_discrete_mle):
 //! it borrows the raw code columns, builds the history embeddings inline, skips
-//! the alphabet scan with `with_alphabet`, and drops the retained inputs with
-//! `global_only`. The joint table is counted densely while it is small relative
+//! the min/max alphabet scan with `with_alphabet` (codes are validated against
+//! the declared range, with an automatic fallback to the inferred path if any
+//! code is out of range), and drops the retained inputs with `global_only`.
+//! The joint table is counted densely while it is small relative
 //! to the sample count and as a hash map otherwise (identical values, only the
 //! speed differs). See
 //! [Performance Benchmarks](super::benchmarks#dense-direct-paths-and-the-known-alphabet-builder).

@@ -11,11 +11,15 @@
 //!
 //! See [`DenseCmiBuilder`](super::DenseCmiBuilder) for the timing-optimised
 //! builder pattern shared by both measures: [`DenseMiBuilder::with_alphabet`]
-//! skips the min/max scan and [`DenseMiBuilder::global_only`] retains no inputs.
+//! skips the min/max scan by validating a declared alphabet up front while
+//! keeping the counting hot path branch-free (falling back to the inferred
+//! path on invalid codes), and [`DenseMiBuilder::global_only`] retains no
+//! inputs.
 //!
 //! [`DiscreteMutualInformation`]: super::DiscreteMutualInformation
 
 use crate::estimators::approaches::discrete::DiscreteMutualInformation;
+use crate::estimators::approaches::discrete::discrete_utils::validate_declared_alphabet;
 use crate::estimators::approaches::discrete::mle::DiscreteEntropy;
 use crate::estimators::traits::{GlobalValue, MutualInformationEstimator, OptionalLocalValues};
 use ndarray::{Array1, ArrayView1};
@@ -57,6 +61,7 @@ impl DenseMiPlan {
         let mut var_range = [0usize; MAX_DENSE_VARS];
         for (i, col) in cols.iter().enumerate() {
             let (mn, rng) = match alphabet {
+                Some(0) => return None,
                 Some(k) => (0i32, k),
                 None => {
                     let (mn, mx) = col
@@ -80,6 +85,14 @@ impl DenseMiPlan {
             }
         }
         let joint_len = cap as usize;
+
+        // Validate the declared 0-based alphabet once, before any count table
+        // is allocated. The cap above keeps `k` within `DENSE_MI_CAP`.
+        if let Some(k) = alphabet
+            && !validate_declared_alphabet(cols, k)
+        {
+            return None;
+        }
 
         let mut var_joint_stride = [0usize; MAX_DENSE_VARS];
         let mut acc = 1usize;
@@ -114,7 +127,8 @@ struct DenseMiCounts {
 }
 
 /// One fused pass: mixed-radix joint code and per-variable marginal counts,
-/// then `Σ H(Xi) − H(X1, …, Xn)` over the dense cells.
+/// then `Σ H(Xi) − H(X1, …, Xn)` over the dense cells. Declared alphabets
+/// were validated in `DenseMiPlan::new`, so no code can be out of range here.
 #[allow(clippy::needless_range_loop)]
 fn count_mi(cols: &[&[i32]], plan: &DenseMiPlan) -> DenseMiCounts {
     let mut joint = vec![0u32; plan.joint_len];
@@ -256,7 +270,8 @@ impl DenseMi {
 /// Integer counts are identical to the general path and `H(joint)` is summed in
 /// the same order, so the value is bit-for-bit the same; the hot loop does one
 /// indexed increment per sample instead of three, and no separate data pass is
-/// needed for the marginals.
+/// needed for the marginals. Declared alphabets were validated in
+/// `DenseMiPlan::new` before any table allocation.
 fn count_mi_bivariate_global(cols: &[&[i32]], plan: &DenseMiPlan) -> f64 {
     let (c0, c1) = (cols[0], cols[1]);
     let (m0, m1) = (plan.col_min[0], plan.col_min[1]);
@@ -264,14 +279,24 @@ fn count_mi_bivariate_global(cols: &[&[i32]], plan: &DenseMiPlan) -> f64 {
     let k1 = plan.var_range[1];
     let stride = plan.var_joint_stride[1];
 
-    // One indexed increment per sample. With a declared (0-based) alphabet the
-    // offsets are zero, so skip the per-sample subtraction entirely. Zipping the
-    // two slices lets the compiler drop the per-element bounds checks on the
-    // inputs; the joint index is still checked.
+    // One indexed increment per sample. When `min == 0` (always true for a
+    // declared alphabet, and common for inferred columns) the offsets are zero,
+    // so skip the per-sample subtraction entirely. Zipping the two slices lets
+    // the compiler drop the per-element bounds checks on the inputs.
     let mut joint = vec![0u32; plan.joint_len];
     if m0 == 0 && m1 == 0 {
+        debug_assert_eq!(plan.joint_len, k0 * k1);
+        debug_assert_eq!(stride, k0);
         for (&a, &b) in c0.iter().zip(c1.iter()) {
-            joint[a as usize + b as usize * stride] += 1;
+            let (x, y) = (a as usize, b as usize);
+            // SAFETY: declared alphabets were validated in `DenseMiPlan::new`;
+            // inferred ranges were observed from the data. Either way
+            // `0 <= a < k0` and `0 <= b < k1`, and
+            // `joint.len() == k0 * k1` with `stride == k0`, so
+            // `x + y * stride < joint.len()`.
+            unsafe {
+                *joint.get_unchecked_mut(x + y * stride) += 1;
+            }
         }
     } else {
         for (&a, &b) in c0.iter().zip(c1.iter()) {
@@ -347,6 +372,14 @@ impl<'a> DenseMiBuilder<'a> {
 
     /// Declare a known per-column alphabet (`states`), skipping the min/max
     /// scan. Every column must hold codes in `0..alphabet`.
+    ///
+    /// Codes are validated against the declared range in a branchless pass
+    /// before the hot counting loops, which therefore carry no per-sample
+    /// bounds branch. If any code is negative or `>= alphabet` (or
+    /// `alphabet == 0`), the builder **falls back** to the
+    /// inferred-alphabet/generic path and still returns the correct value; it
+    /// never treats out-of-range codes as valid states or indexes out of
+    /// bounds.
     pub fn with_alphabet(mut self, alphabet: usize) -> Self {
         self.alphabet = Some(alphabet);
         self
@@ -401,3 +434,50 @@ impl OptionalLocalValues for DenseMiGlobal {
 }
 
 impl MutualInformationEstimator for DenseMiGlobal {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_alphabet_boundary_codes_stay_on_dense_path() {
+        let n = 64;
+        for alphabet in [1usize, 2, 4, 17] {
+            let top = alphabet as i32 - 1;
+            let column = |offset: usize| -> Vec<i32> {
+                (0..n)
+                    .map(|i| match (i + offset) % 3 {
+                        0 => 0,
+                        1 => top,
+                        _ => (i % alphabet) as i32,
+                    })
+                    .collect()
+            };
+            let x = column(0);
+            let y = column(1);
+            let cols = [x.as_slice(), y.as_slice()];
+
+            let plan = DenseMiPlan::new(&cols, Some(alphabet))
+                .unwrap_or_else(|| panic!("boundary alphabet {alphabet} rejected"));
+            assert_eq!(plan.var_range[0], alphabet);
+            assert_eq!(plan.var_range[1], alphabet);
+            let counts = count_mi(&cols, &plan);
+            assert_eq!(counts.joint.iter().sum::<u32>() as usize, n);
+            assert!(counts.global.is_finite());
+            assert!(DenseMi::from_columns(&cols, Some(alphabet)).is_some());
+            assert!(dense_mi_global(&cols, Some(alphabet)).is_some());
+
+            let mut negative = x.clone();
+            negative[0] = -1;
+            let neg_cols = [negative.as_slice(), y.as_slice()];
+            assert!(DenseMiPlan::new(&neg_cols, Some(alphabet)).is_none());
+            assert!(dense_mi_global(&neg_cols, Some(alphabet)).is_none());
+
+            let mut out_of_range = x.clone();
+            out_of_range[0] = top + 1;
+            let oob_cols = [out_of_range.as_slice(), y.as_slice()];
+            assert!(DenseMiPlan::new(&oob_cols, Some(alphabet)).is_none());
+            assert!(dense_mi_global(&oob_cols, Some(alphabet)).is_none());
+        }
+    }
+}

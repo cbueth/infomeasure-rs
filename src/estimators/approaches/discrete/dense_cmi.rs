@@ -51,7 +51,10 @@
 //! values with a leaner setup for callers that know the alphabet and only need
 //! the average:
 //!
-//! - [`DenseCmiBuilder::with_alphabet`] skips the scan (codes must be 0-based),
+//! - [`DenseCmiBuilder::with_alphabet`] validates the declared 0-based alphabet
+//!   in a branchless pass up front instead of inferring ranges with a min/max
+//!   scan, so the counting loops stay branch-free, and falls back to the
+//!   inferred/generic path if any code is out of range,
 //! - [`DenseCmiBuilder::global_only`] retains no inputs and returns
 //!   [`DenseCmiGlobal`], which does **not** implement [`LocalValues`], so a
 //!   local request cannot silently produce garbage.
@@ -60,6 +63,9 @@
 //! [`LocalValues`]: crate::estimators::traits::LocalValues
 
 use crate::estimators::approaches::discrete::DiscreteConditionalMutualInformation;
+use crate::estimators::approaches::discrete::discrete_utils::{
+    reduce_views_compact, validate_declared_alphabet,
+};
 use crate::estimators::approaches::discrete::mle::DiscreteEntropy;
 use crate::estimators::traits::{
     ConditionalMutualInformationEstimator, GlobalValue, OptionalLocalValues,
@@ -172,6 +178,7 @@ impl DensePlan {
             let mut range_total = 1usize;
             for &c in idxs {
                 let (mn, rng) = match alphabet {
+                    Some(0) => return None,
                     Some(k) => (0i32, k),
                     None => {
                         let (mn, mx) = cols[c]
@@ -222,6 +229,14 @@ impl DensePlan {
             return None;
         }
 
+        // Validate the declared 0-based alphabet once, before any count tables
+        // are allocated, so the counting loops stay branch-free.
+        if let Some(k) = alphabet
+            && !validate_declared_alphabet(cols, k)
+        {
+            return None;
+        }
+
         Some(Self {
             n,
             n_series,
@@ -237,6 +252,13 @@ impl DensePlan {
         })
     }
 }
+
+/// Counting result for the dense-joint path: joint, marginal, conditioning
+/// counts, and the summed global value.
+type DenseCountResult = (Vec<u32>, Vec<u32>, Vec<u32>, f64);
+
+/// Counting result for the sparse-joint path.
+type SparseCountResult = (FxHashMap<u64, u32>, Vec<u32>, Vec<u32>, f64);
 
 /// Joint-count storage.
 enum Joint {
@@ -261,7 +283,11 @@ impl Joint {
 ///
 /// The joint is accumulated either in a dense table or in a hash map, chosen by
 /// [`DensePlan`]. The two are fully separate loops (see [`count_dense_flat`] and
-/// [`count_sparse_flat`]) so the dense path keeps its tight indexing.
+/// [`count_sparse_flat`]) so the dense path keeps its tight indexing. A
+/// declared alphabet was already validated in [`DensePlan::new`], so the loops
+/// need no explicit code-range checks. [`count_dense_flat`] additionally uses
+/// the plan's index invariants for unchecked dense-table updates; the grouped
+/// and sparse loops keep ordinary safe slice indexing.
 fn count(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
@@ -293,7 +319,7 @@ fn count_dense_flat(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>, f64) {
+) -> DenseCountResult {
     let mut joint = vec![0u32; plan.joint_len];
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
@@ -327,10 +353,19 @@ fn count_dense_flat(
             }
             let x = (c0[t] - m0) as usize;
             let y = (c1[t] - m1) as usize;
-            joint[cond_code * cond_joint_stride + x * s0 + y * s1] += 1;
-            marginal[o0 + x * cond_range + cond_code] += 1;
-            marginal[o1 + y * cond_range + cond_code] += 1;
-            cond[cond_code] += 1;
+            let jidx = cond_code * cond_joint_stride + x * s0 + y * s1;
+            // SAFETY: the dense plan sizes `joint` to the product of all
+            // variable ranges, `marginal` to the sum of per-variable
+            // `range * cond_range` slabs, and `cond` to `cond_range`. The
+            // inferred ranges were observed in the data and a declared
+            // alphabet was validated in `DensePlan::new`, so all three indices
+            // are in bounds by construction.
+            unsafe {
+                *joint.get_unchecked_mut(jidx) += 1;
+                *marginal.get_unchecked_mut(o0 + x * cond_range + cond_code) += 1;
+                *marginal.get_unchecked_mut(o1 + y * cond_range + cond_code) += 1;
+                *cond.get_unchecked_mut(cond_code) += 1;
+            }
         }
         let global = finish_dense(plan, &marginal, &cond, &joint);
         return (joint, marginal, cond, global);
@@ -345,10 +380,18 @@ fn count_dense_flat(
         for (i, &(col, mn)) in series.iter().enumerate() {
             let code = (col[t] - mn) as usize;
             jidx += code * var_stride[i];
-            marginal[marginal_off[i] + code * cond_range + cond_code] += 1;
+            // SAFETY: `code < var_range[i]` and `cond_code < cond_range`, and
+            // the marginal slab offsets/lengths are built from those ranges.
+            unsafe {
+                *marginal.get_unchecked_mut(marginal_off[i] + code * cond_range + cond_code) += 1;
+            }
         }
-        joint[jidx] += 1;
-        cond[cond_code] += 1;
+        // SAFETY: mixed-radix codes stay below the product of all ranges,
+        // which is the allocated `joint` length on the dense path.
+        unsafe {
+            *joint.get_unchecked_mut(jidx) += 1;
+            *cond.get_unchecked_mut(cond_code) += 1;
+        }
     }
 
     let global = finish_dense(plan, &marginal, &cond, &joint);
@@ -361,7 +404,7 @@ fn count_dense_grouped(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (Vec<u32>, Vec<u32>, Vec<u32>, f64) {
+) -> DenseCountResult {
     let mut joint = vec![0u32; plan.joint_len];
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
@@ -395,7 +438,7 @@ fn count_sparse_flat(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (FxHashMap<u64, u32>, Vec<u32>, Vec<u32>, f64) {
+) -> SparseCountResult {
     let mut joint: FxHashMap<u64, u32> = FxHashMap::default();
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
@@ -463,7 +506,7 @@ fn count_sparse_grouped(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
     plan: &DensePlan,
-) -> (FxHashMap<u64, u32>, Vec<u32>, Vec<u32>, f64) {
+) -> SparseCountResult {
     let mut joint: FxHashMap<u64, u32> = FxHashMap::default();
     let mut marginal = vec![0u32; plan.marginal_len];
     let mut cond = vec![0u32; plan.cond_range];
@@ -679,8 +722,9 @@ impl DenseCmi {
 
     /// Build from contiguous code columns and explicit variable groups. The last
     /// group of `var_cols` is the condition. When `alphabet` is given, every
-    /// column is assumed to hold values in `0..alphabet` and the min/max scan is
-    /// skipped.
+    /// column is validated against `0..alphabet` before counting; `None` is
+    /// returned if any code is out of range, and the caller falls back to the
+    /// inferred/generic path.
     pub(crate) fn from_columns(
         cols: &[&[i32]],
         var_cols: &[Vec<usize>],
@@ -757,8 +801,8 @@ impl DenseCmi {
 
 /// Compute the direct CMI average without retaining any inputs.
 ///
-/// Returns `None` only when the marginal tables would be too large; the caller
-/// then falls back to the generic estimator.
+/// Returns `None` when the marginal tables would be too large or a declared
+/// alphabet is violated; the caller then falls back to the generic estimator.
 pub(crate) fn dense_cmi_global(
     cols: &[&[i32]],
     var_cols: &[Vec<usize>],
@@ -927,8 +971,14 @@ impl<'a> DenseCmiBuilder<'a> {
     }
 
     /// Declare a known per-column alphabet (`states`), skipping the min/max
-    /// scan. Every column must hold codes in `0..alphabet`; otherwise the
-    /// result is unspecified.
+    /// scan. Every column must hold codes in `0..alphabet`.
+    ///
+    /// Codes are validated against the declared range in a branchless pass
+    /// before counting, so the hot counting loops carry no per-code bounds
+    /// branch. If any code is negative or `>= alphabet` (or `alphabet == 0`),
+    /// the builder **falls back** to the inferred/generic path and still
+    /// returns the correct value; it never treats out-of-range codes as valid
+    /// states or indexes out of bounds.
     pub fn with_alphabet(mut self, alphabet: usize) -> Self {
         self.alphabet = Some(alphabet);
         self
@@ -970,32 +1020,16 @@ impl<'a> DenseCmiBuilder<'a> {
     }
 
     fn reduce_group(&self, group: &[usize]) -> Array1<i32> {
-        let n = self.cols[group[0]].len();
-        let mut strides = Vec::with_capacity(group.len());
-        let mut mins = Vec::with_capacity(group.len());
-        let mut acc = 1i32;
-        for &c in group {
-            let col = &self.cols[c];
-            let (mn, mx) = match self.alphabet {
-                Some(k) => (0, k as i32 - 1),
-                None => (
-                    *col.iter().min().unwrap_or(&0),
-                    *col.iter().max().unwrap_or(&0),
-                ),
-            };
-            strides.push(acc);
-            mins.push(mn);
-            acc = acc.saturating_mul(mx - mn + 1);
-        }
-        let mut out = Array1::zeros(n);
-        for t in 0..n {
-            let mut code = 0i32;
-            for (j, &c) in group.iter().enumerate() {
-                code += (self.cols[c][t] - mins[j]).saturating_mul(strides[j]);
-            }
-            out[t] = code;
-        }
-        out
+        // Use the shared wide-label-safe joint reduction: it computes ranges in
+        // `i64`/`u128`, handles negative and sparse labels, and falls back to a
+        // hash-map tuple key when a mixed-radix table would overflow. This path
+        // also runs when a declared alphabet failed validation, so it never
+        // trusts `self.alphabet`.
+        let views: Vec<ArrayView1<i32>> = group
+            .iter()
+            .map(|&c| ArrayView1::from(&self.cols[c][..]))
+            .collect();
+        reduce_views_compact(&views)
     }
 }
 
@@ -1025,3 +1059,52 @@ impl OptionalLocalValues for DenseCmiGlobal {
 }
 
 impl ConditionalMutualInformationEstimator for DenseCmiGlobal {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_alphabet_boundary_codes_stay_on_dense_path() {
+        let n = 128;
+        for alphabet in [1usize, 2, 4, 17] {
+            let top = alphabet as i32 - 1;
+            let column = |offset: usize| -> Vec<i32> {
+                (0..n)
+                    .map(|i| match (i + offset) % 3 {
+                        0 => 0,
+                        1 => top,
+                        _ => (i % alphabet) as i32,
+                    })
+                    .collect()
+            };
+            let x = column(0);
+            let y = column(1);
+            let z = column(2);
+            let cols = [x.as_slice(), y.as_slice(), z.as_slice()];
+            let var_cols = vec![vec![0], vec![1], vec![2]];
+
+            let plan = DensePlan::new(&cols, &var_cols, Some(alphabet))
+                .unwrap_or_else(|| panic!("boundary alphabet {alphabet} rejected"));
+            assert_eq!(plan.var_range, vec![alphabet; 3]);
+            assert_eq!(plan.joint_len, alphabet * alphabet * alphabet);
+            assert!(plan.dense_joint);
+            let (_, _, _, global) = count(&cols, &var_cols, &plan);
+            assert!(global.is_finite());
+            assert!(DenseCmi::from_columns(&cols, &var_cols, Some(alphabet)).is_some());
+            assert!(dense_cmi_global(&cols, &var_cols, Some(alphabet)).is_some());
+
+            let mut negative = x.clone();
+            negative[0] = -1;
+            let neg_cols = [negative.as_slice(), y.as_slice(), z.as_slice()];
+            assert!(DensePlan::new(&neg_cols, &var_cols, Some(alphabet)).is_none());
+            assert!(dense_cmi_global(&neg_cols, &var_cols, Some(alphabet)).is_none());
+
+            let mut out_of_range = x.clone();
+            out_of_range[0] = top + 1;
+            let oob_cols = [out_of_range.as_slice(), y.as_slice(), z.as_slice()];
+            assert!(DensePlan::new(&oob_cols, &var_cols, Some(alphabet)).is_none());
+            assert!(dense_cmi_global(&oob_cols, &var_cols, Some(alphabet)).is_none());
+        }
+    }
+}

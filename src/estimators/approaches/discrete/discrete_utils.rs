@@ -130,6 +130,154 @@ impl DiscreteDataset {
         }
     }
 
+    /// Build a global-value-only dataset from a **borrowed** slice, retaining
+    /// only the support counts and probabilities (no owned copy of the raw
+    /// observations). Used by estimators whose formula needs counts or
+    /// probabilities rather than only the precomputed MLE entropy.
+    ///
+    /// `data` is left empty and `has_data` is false, so local values are
+    /// unavailable. As in [`Self::from_borrowed`], counts are computed in one
+    /// pass over the borrowed slice.
+    pub(crate) fn from_borrowed_histogram(data: &[i32]) -> Self {
+        Self::borrowed_histogram(data, true)
+    }
+
+    /// Like [`Self::from_borrowed_histogram`], but omits the probability map
+    /// for estimators whose formulas only read counts.
+    pub(crate) fn from_borrowed_histogram_without_dist(data: &[i32]) -> Self {
+        Self::borrowed_histogram(data, false)
+    }
+
+    fn borrowed_histogram(data: &[i32], include_dist: bool) -> Self {
+        let n = data.len();
+        Self::from_counts_only(count_frequencies_slice(data), n, include_dist)
+    }
+
+    /// Like [`Self::from_borrowed_histogram`] with a known alphabet
+    /// (`0..alphabet`): counts into a dense histogram in one pass and falls
+    /// back to the general borrowed histogram if any value lies outside
+    /// `0..alphabet` or the declared alphabet is implausibly large for the
+    /// input (guarded before any allocation).
+    pub(crate) fn from_borrowed_histogram_with_alphabet(data: &[i32], alphabet: usize) -> Self {
+        Self::borrowed_histogram_with_alphabet_impl(data, alphabet, true)
+    }
+
+    /// Like [`Self::from_borrowed_histogram_with_alphabet`], without the
+    /// probability map for estimators that only read counts.
+    pub(crate) fn from_borrowed_histogram_with_alphabet_without_dist(
+        data: &[i32],
+        alphabet: usize,
+    ) -> Self {
+        Self::borrowed_histogram_with_alphabet_impl(data, alphabet, false)
+    }
+
+    fn borrowed_histogram_with_alphabet_impl(
+        data: &[i32],
+        alphabet: usize,
+        include_dist: bool,
+    ) -> Self {
+        let n = data.len();
+        if !dense_alphabet_within_limit(alphabet, n) {
+            return Self::borrowed_histogram(data, include_dist);
+        }
+        let mut dense = vec![0usize; alphabet];
+        for &v in data {
+            // A negative code wraps to an index far above the table cap on
+            // cast and misses `get_mut`, so no separate sign check is needed.
+            match dense.get_mut(v as usize) {
+                Some(c) => *c += 1,
+                None => return Self::borrowed_histogram(data, include_dist),
+            }
+        }
+        let nonzero = dense.iter().filter(|&&cnt| cnt != 0).count();
+        let mut counts = FxHashMap::with_capacity_and_hasher(nonzero, Default::default());
+        for (i, &cnt) in dense.iter().enumerate() {
+            if cnt != 0 {
+                counts.insert(i as i32, cnt);
+            }
+        }
+        Self::from_counts_only(counts, n, include_dist)
+    }
+
+    /// Build a global-value-only dataset from validated support labels and
+    /// positive counts. No raw observations are retained (`has_data` is false).
+    pub(crate) fn from_labeled_counts(labels: &[i32], counts: &[usize], n: usize) -> Self {
+        Self::labeled_counts(labels, counts, n, true)
+    }
+
+    /// Like [`Self::from_labeled_counts`], without the probability map for
+    /// estimators that only read counts.
+    pub(crate) fn from_labeled_counts_without_dist(
+        labels: &[i32],
+        counts: &[usize],
+        n: usize,
+    ) -> Self {
+        Self::labeled_counts(labels, counts, n, false)
+    }
+
+    fn labeled_counts(labels: &[i32], counts: &[usize], n: usize, include_dist: bool) -> Self {
+        let k = labels.len();
+        let n_f = n as f64;
+        let mut count_map = FxHashMap::with_capacity_and_hasher(k, Default::default());
+        let mut dist = if include_dist {
+            FxHashMap::with_capacity_and_hasher(k, Default::default())
+        } else {
+            FxHashMap::default()
+        };
+        for (&label, &cnt) in labels.iter().zip(counts.iter()) {
+            debug_assert_ne!(cnt, 0, "validated counts are positive");
+            count_map.insert(label, cnt);
+            if include_dist {
+                dist.insert(label, cnt as f64 / n_f);
+            }
+        }
+        Self {
+            data: Array1::zeros(0),
+            counts: count_map,
+            n,
+            k,
+            dist,
+            has_data: false,
+            entropy: None,
+            dense: None,
+        }
+    }
+
+    fn from_counts_only(counts: FxHashMap<i32, usize>, n: usize, include_dist: bool) -> Self {
+        let k = counts.len();
+        let n_f = n as f64;
+        let mut dist = if include_dist {
+            FxHashMap::with_capacity_and_hasher(k, Default::default())
+        } else {
+            FxHashMap::default()
+        };
+        if include_dist {
+            for (val, cnt) in counts.iter() {
+                dist.insert(*val, *cnt as f64 / n_f);
+            }
+        }
+        Self {
+            data: Array1::zeros(0),
+            counts,
+            n,
+            k,
+            dist,
+            has_data: false,
+            entropy: None,
+            dense: None,
+        }
+    }
+
+    /// Panic with an explanatory message when a direct `local_values()` call is
+    /// made on a borrowed/counts dataset that retains no per-sample sequence.
+    pub(crate) fn require_local_data(&self, estimator: &str) {
+        if !self.has_data {
+            panic!(
+                "local values are unavailable for {estimator} built from a borrowed slice or precomputed counts; use owned data or OptionalLocalValues::local_values_opt()"
+            );
+        }
+    }
+
     /// Map each sample to its probability using the cached distribution dictionary
     pub fn map_probs(&self) -> Array1<f64> {
         if !self.has_data {
@@ -138,22 +286,26 @@ impl DiscreteDataset {
         self.data.mapv(|v| self.dist[&v])
     }
 
-    /// Like [`Self::from_borrowed`], but with a known alphabet: the counts go
-    /// into a dense histogram of size `alphabet` in a **single pass** (no
+    /// Borrowed, global-value-only variant with a **known alphabet** (`0..alphabet`):
+    /// counts into a dense histogram of size `alphabet` in a **single pass** (no
     /// min/max scan), and the entropy is computed eagerly. Falls back to
-    /// [`Self::from_borrowed`] if a value lies outside `0..alphabet`.
+    /// [`Self::from_borrowed`] if a value lies outside `0..alphabet` or the
+    /// declared alphabet is implausibly large for the input (guarded before any
+    /// allocation).
     ///
     /// Codes must be 0-based; this is the fast path the discrete benchmarks use.
     pub fn from_borrowed_with_alphabet(data: &[i32], alphabet: usize) -> Self {
         let n = data.len();
-        if alphabet == 0 || n == 0 {
+        if !dense_alphabet_within_limit(alphabet, n) {
             return Self::from_borrowed(data);
         }
         let mut counts = vec![0u32; alphabet];
         for &v in data {
+            // A negative code wraps to an index far above the table cap on
+            // cast and misses `get_mut`, so no separate sign check is needed.
             match counts.get_mut(v as usize) {
                 Some(c) => *c += 1,
-                // Negative values wrap to a huge index; out-of-alphabet too.
+                // Out-of-alphabet value.
                 None => return Self::from_borrowed(data),
             }
         }
@@ -193,6 +345,84 @@ impl DiscreteDataset {
         }
         self.dist.clone()
     }
+}
+
+/// Largest dense alphabet table we allocate for the declared-alphabet borrowed
+/// constructors. Larger caller-supplied alphabets fall back to the general
+/// borrowed histogram path instead of attempting a huge allocation.
+const MAX_DENSE_ALPHABET: usize = 1 << 20;
+
+/// Whether a declared alphabet is safe to materialise densely for `n` samples:
+/// reject empty alphabets and implausibly large tables (both an absolute cap
+/// and a size relative to the input).
+fn dense_alphabet_within_limit(alphabet: usize, n: usize) -> bool {
+    if alphabet == 0 || n == 0 {
+        return false;
+    }
+    let relative_cap = n.saturating_mul(16).max(4096);
+    alphabet <= MAX_DENSE_ALPHABET && alphabet <= relative_cap
+}
+
+/// Validate every column against a declared 0-based alphabet (`0..alphabet`).
+/// Callers only use this after the dense-plan table caps have bounded the
+/// alphabet, so negative codes wrap to large unsigned values and fail the
+/// range check. Marked `#[inline(never)]` to keep plan construction compact.
+#[inline(never)]
+pub(crate) fn validate_declared_alphabet(cols: &[&[i32]], alphabet: usize) -> bool {
+    let Ok(k) = u32::try_from(alphabet) else {
+        return false;
+    };
+    if k == 0 {
+        return false;
+    }
+    cols.iter().all(|col| all_codes_in_range(col, k))
+}
+
+/// Check one column against `0..k` for a bounded positive alphabet.
+///
+/// On x86_64 this uses baseline SSE2 directly: XOR with the sign bit maps the
+/// unsigned range check to a signed comparison, so the hot loop is one load,
+/// XOR, compare and OR per four samples and LLVM unrolls it further.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn all_codes_in_range(data: &[i32], k: u32) -> bool {
+    use std::arch::x86_64::*;
+
+    // SAFETY: x86_64 guarantees SSE2, and each chunk of 8 has two valid
+    // unaligned 128-bit loads. The final scalar check covers the tail.
+    unsafe {
+        let bias = _mm_set1_epi32(i32::MIN);
+        let limit = _mm_set1_epi32(((k ^ 0x8000_0000).wrapping_sub(1)) as i32);
+        let mut bad = _mm_setzero_si128();
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            let v0 = _mm_loadu_si128(chunk.as_ptr() as *const __m128i);
+            let v1 = _mm_loadu_si128(chunk.as_ptr().add(4) as *const __m128i);
+            let b0 = _mm_xor_si128(v0, bias);
+            let b1 = _mm_xor_si128(v1, bias);
+            // A biased value greater than `limit` corresponds to an unsigned
+            // code `>= k`, including negative `i32` cast to a large `u32`.
+            let i0 = _mm_cmpgt_epi32(b0, limit);
+            let i1 = _mm_cmpgt_epi32(b1, limit);
+            bad = _mm_or_si128(bad, _mm_or_si128(i0, i1));
+        }
+        if _mm_movemask_ps(_mm_castsi128_ps(bad)) != 0 {
+            return false;
+        }
+        chunks.remainder().iter().all(|&v| (v as u32) < k)
+    }
+}
+
+/// Portable fallback: one unsigned max reduction, which auto-vectorises on
+/// AArch64 and other targets.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn all_codes_in_range(data: &[i32], k: u32) -> bool {
+    let mut max_code = 0u32;
+    for &v in data {
+        max_code = max_code.max(v as u32);
+    }
+    max_code < k
 }
 
 /// Build a dense histogram `(min_value, counts)` for a non-negative value range
@@ -585,6 +815,66 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case(usize::MAX)]
+    #[case(1usize << 40)]
+    #[case(1 << 20)]
+    #[case(0)]
+    fn dense_alphabet_guard_falls_back_without_large_allocation(#[case] alphabet: usize) {
+        let data = vec![0, 2, 1, 2, 0];
+        assert!(!dense_alphabet_within_limit(alphabet, data.len()));
+
+        let mle = DiscreteDataset::from_borrowed_with_alphabet(&data, alphabet);
+        assert_eq!(mle.n, data.len());
+        assert_eq!(mle.k, 3);
+        if let Some((_, dense)) = &mle.dense {
+            assert!(dense.len() <= 3, "fallback allocated oversized histogram");
+        }
+
+        for ds in [
+            DiscreteDataset::from_borrowed_histogram_with_alphabet(&data, alphabet),
+            DiscreteDataset::from_borrowed_histogram_with_alphabet_without_dist(&data, alphabet),
+        ] {
+            assert_eq!(ds.n, data.len());
+            assert_eq!(ds.k, 3);
+            assert_eq!(ds.counts.len(), 3);
+            assert!(!ds.has_data);
+        }
+    }
+
+    #[rstest]
+    #[case(vec![0, 2, 2, 0, 2, 0], 10)]
+    #[case(vec![0, 1, 2, 1, 0], 2048)]
+    fn declared_alphabet_within_limit_preserves_observed_support(
+        #[case] data: Vec<i32>,
+        #[case] alphabet: usize,
+    ) {
+        assert!(dense_alphabet_within_limit(alphabet, data.len()));
+        let owned = DiscreteDataset::from_data(Array1::from(data.clone()));
+        let mle = DiscreteDataset::from_borrowed_with_alphabet(&data, alphabet);
+        assert_eq!(mle.k, owned.k);
+        assert_eq!(mle.n, owned.n);
+        let hist = DiscreteDataset::from_borrowed_histogram_with_alphabet(&data, alphabet);
+        assert_eq!(hist.k, owned.k);
+        assert_eq!(hist.prob_map(), owned.prob_map());
+    }
+
+    #[test]
+    fn labeled_counts_can_omit_dist() {
+        let labels = [-1, 4, 9];
+        let counts = [2usize, 1, 3];
+        let with_dist = DiscreteDataset::from_labeled_counts(&labels, &counts, 6);
+        assert_eq!(with_dist.dist.len(), 3);
+        assert!(!with_dist.has_data);
+
+        let without_dist = DiscreteDataset::from_labeled_counts_without_dist(&labels, &counts, 6);
+        assert!(without_dist.dist.is_empty());
+        assert_eq!(without_dist.counts.len(), 3);
+        assert_eq!(without_dist.n, 6);
+        assert_eq!(without_dist.k, 3);
+        assert!(!without_dist.has_data);
+    }
+
     #[test]
     fn reduce_joint_space_compact_empty_arrays() {
         let empty: Array1<i32> = Array1::from(vec![]);
@@ -607,5 +897,33 @@ mod tests {
         let result = reduce_joint_space_compact(&[a, b]);
         let expected = Array1::from((0..n as i32).collect::<Vec<_>>());
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn validate_declared_alphabet_handles_boundaries_and_negatives() {
+        // Length 37 covers SIMD chunks plus the scalar tail on all targets.
+        let valid: Vec<i32> = (0..37).map(|i| i % 5).collect();
+        assert!(validate_declared_alphabet(&[valid.as_slice()], 5));
+        assert!(validate_declared_alphabet(
+            &[valid.as_slice(), valid.as_slice()],
+            5
+        ));
+        for pos in 0..valid.len() {
+            for bad in [-1, i32::MIN, 5, i32::MAX] {
+                let mut data = valid.clone();
+                data[pos] = bad;
+                assert!(
+                    !validate_declared_alphabet(&[data.as_slice()], 5),
+                    "invalid value {bad} at position {pos} was accepted"
+                );
+            }
+        }
+        assert!(validate_declared_alphabet(&[&[0, 0, 0][..]], 1));
+        assert!(!validate_declared_alphabet(&[&[0, 1][..]], 1));
+        assert!(!validate_declared_alphabet(&[&[0, -1][..]], 1));
+        assert!(!validate_declared_alphabet(&[valid.as_slice()], 0));
+        if usize::BITS > 32 {
+            assert!(!validate_declared_alphabet(&[valid.as_slice()], usize::MAX));
+        }
     }
 }

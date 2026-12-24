@@ -412,3 +412,610 @@ fn mi_bivariate_global_matches_local_build_exactly(#[values(2, 5, 10, 25)] state
         .global_value();
     assert_eq!(global, build);
 }
+
+/// A declared alphabet that does not cover the input (negative code, positive
+/// out-of-range code, or an empty alphabet) must fall back to the inferred /
+/// generic path instead of indexing out of bounds or returning a wrong value.
+#[rstest]
+fn mi_builder_invalid_declared_alphabet_falls_back(#[values(0, 1, 2, 3)] kind: usize) {
+    let states = 4i32;
+    let mut x = codes(200, states, 501);
+    let mut y = codes(200, states, 502);
+    let alphabet = match kind {
+        0 => {
+            x[0] = -1;
+            states as usize
+        }
+        1 => {
+            x[3] = states;
+            states as usize
+        }
+        2 => {
+            y[7] = 99;
+            states as usize
+        }
+        _ => {
+            y[11] = -5;
+            0
+        }
+    };
+
+    let generic =
+        MutualInformation::new_discrete_mle(&[Array1::from(x.clone()), Array1::from(y.clone())]);
+    let expected = generic.global_value();
+
+    let inferred = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "mi invalid inferred");
+
+    let global = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(alphabet)
+        .global_only();
+    assert!(!global.supports_local());
+    assert!(global.local_values_opt().is_err());
+    assert_close(
+        expected,
+        global.global_value(),
+        "mi invalid declared global",
+    );
+
+    let built = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(alphabet)
+        .build();
+    assert_close(expected, built.global_value(), "mi invalid declared build");
+
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+}
+
+/// Invalid declared alphabets in the CMI builder fall back to the generic
+/// inferred estimator and agree with the owned constructor.
+#[rstest]
+fn cmi_builder_invalid_declared_alphabet_falls_back(#[values(0, 1, 2, 3)] kind: usize) {
+    let states = 4i32;
+    let mut x = codes(200, states, 511);
+    let mut y = codes(200, states, 512);
+    let mut z = codes(200, states, 513);
+    let alphabet = match kind {
+        0 => {
+            x[0] = -1;
+            states as usize
+        }
+        1 => {
+            y[5] = states;
+            states as usize
+        }
+        2 => {
+            z[9] = -3;
+            states as usize
+        }
+        _ => {
+            x[2] = 17;
+            0
+        }
+    };
+
+    let generic = MutualInformation::new_cmi_discrete_mle(
+        &[Array1::from(x.clone()), Array1::from(y.clone())],
+        &Array1::from(z.clone()),
+    );
+    let expected = generic.global_value();
+
+    let inferred = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "cmi invalid inferred");
+
+    let global = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(alphabet)
+        .global_only();
+    assert!(!global.supports_local());
+    assert!(global.local_values_opt().is_err());
+    assert_close(
+        expected,
+        global.global_value(),
+        "cmi invalid declared global",
+    );
+
+    let built = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(alphabet)
+        .build();
+    assert_close(expected, built.global_value(), "cmi invalid declared build");
+
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+}
+
+/// Invalid declared alphabets in the TE builder fall back safely.
+#[rstest]
+fn te_builder_invalid_declared_alphabet_falls_back(#[values(0, 1, 2)] kind: usize) {
+    let states = 3i32;
+    let mut source = codes(300, states, 521);
+    let mut dest = codes(300, states, 522);
+    let alphabet = match kind {
+        0 => {
+            source[0] = -2;
+            states as usize
+        }
+        1 => {
+            dest[4] = states;
+            states as usize
+        }
+        _ => {
+            dest[8] = -7;
+            0
+        }
+    };
+
+    let generic = TransferEntropy::new_discrete_mle(
+        &Array1::from(source.clone()),
+        &Array1::from(dest.clone()),
+        1,
+        1,
+        1,
+    );
+    let expected = generic.global_value();
+
+    let inferred = TransferEntropy::te_discrete_mle(&source, &dest, 1, 1, 1)
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "te invalid inferred");
+
+    let declared = TransferEntropy::te_discrete_mle(&source, &dest, 1, 1, 1)
+        .with_alphabet(alphabet)
+        .global_only();
+    assert!(!declared.supports_local());
+    assert!(declared.local_values_opt().is_err());
+    assert_close(
+        expected,
+        declared.global_value(),
+        "te invalid declared global",
+    );
+
+    let built = TransferEntropy::te_discrete_mle(&source, &dest, 1, 1, 1)
+        .with_alphabet(alphabet)
+        .build();
+    assert_close(expected, built.global_value(), "te invalid declared build");
+}
+
+/// Invalid declared alphabets in the CTE builder fall back safely.
+#[rstest]
+fn cte_builder_invalid_declared_alphabet_falls_back(#[values(0, 1, 2)] kind: usize) {
+    let states = 3i32;
+    let mut source = codes(300, states, 531);
+    let mut dest = codes(300, states, 532);
+    let mut cond = codes(300, states, 533);
+    let alphabet = match kind {
+        0 => {
+            source[1] = -1;
+            states as usize
+        }
+        1 => {
+            cond[3] = states + 2;
+            states as usize
+        }
+        _ => {
+            dest[6] = -9;
+            0
+        }
+    };
+
+    let generic = TransferEntropy::new_cte_discrete_mle(
+        &Array1::from(source.clone()),
+        &Array1::from(dest.clone()),
+        &Array1::from(cond.clone()),
+        1,
+        1,
+        1,
+        1,
+    );
+    let expected = generic.global_value();
+
+    let inferred = TransferEntropy::cte_discrete_mle(&source, &dest, &cond, 1, 1, 1, 1)
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "cte invalid inferred");
+
+    let declared = TransferEntropy::cte_discrete_mle(&source, &dest, &cond, 1, 1, 1, 1)
+        .with_alphabet(alphabet)
+        .global_only();
+    assert!(!declared.supports_local());
+    assert!(declared.local_values_opt().is_err());
+    assert_close(
+        expected,
+        declared.global_value(),
+        "cte invalid declared global",
+    );
+
+    let built = TransferEntropy::cte_discrete_mle(&source, &dest, &cond, 1, 1, 1, 1)
+        .with_alphabet(alphabet)
+        .build();
+    assert_close(expected, built.global_value(), "cte invalid declared build");
+}
+
+fn wide_codes(n: usize, seed: u64) -> Vec<i32> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    (0..n)
+        .map(|i| match i % 8 {
+            0 => i32::MIN,
+            1 => i32::MAX,
+            2 => 0,
+            3 => -1,
+            4 => 1_000_000_000,
+            5 => -1_000_000_000,
+            6 => 42,
+            _ => rng.gen_range(-2..3),
+        })
+        .collect()
+}
+
+/// Wide labels (including `i32::MIN`/`i32::MAX`) with an invalid declared
+/// alphabet must take the safe generic fallback without overflowing the
+/// reduction arithmetic, for MI and CMI including local-value parity.
+#[test]
+fn mi_cmi_wide_labels_invalid_alphabet_fall_back_safely() {
+    let n = 160;
+    let x = wide_codes(n, 601);
+    let y = wide_codes(n, 602);
+    let z = wide_codes(n, 603);
+
+    // MI
+    let generic =
+        MutualInformation::new_discrete_mle(&[Array1::from(x.clone()), Array1::from(y.clone())]);
+    let expected = generic.global_value();
+    assert!(expected.is_finite());
+    let inferred = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "mi wide inferred");
+    let declared = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(4)
+        .global_only();
+    assert_close(
+        expected,
+        declared.global_value(),
+        "mi wide invalid declared global",
+    );
+    assert!(!declared.supports_local());
+    assert!(declared.local_values_opt().is_err());
+    let built = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(4)
+        .build();
+    assert_close(
+        expected,
+        built.global_value(),
+        "mi wide invalid declared build",
+    );
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+
+    // CMI
+    let generic = MutualInformation::new_cmi_discrete_mle(
+        &[Array1::from(x.clone()), Array1::from(y.clone())],
+        &Array1::from(z.clone()),
+    );
+    let expected = generic.global_value();
+    assert!(expected.is_finite());
+    let inferred = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "cmi wide inferred");
+    let declared = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(4)
+        .global_only();
+    assert_close(
+        expected,
+        declared.global_value(),
+        "cmi wide invalid declared global",
+    );
+    assert!(!declared.supports_local());
+    assert!(declared.local_values_opt().is_err());
+    let built = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(4)
+        .build();
+    assert_close(
+        expected,
+        built.global_value(),
+        "cmi wide invalid declared build",
+    );
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+}
+
+/// Wide labels with invalid declared alphabets across TE/CTE embed parameters
+/// (including `step_size > 1` and history lengths > 1), with local parity for
+/// the `.build()` terminal.
+#[rstest]
+fn te_cte_wide_labels_invalid_alphabet_fall_back_safely(
+    #[values((1, 1, 1), (2, 1, 1), (1, 2, 2), (2, 2, 3))] params: (usize, usize, usize),
+) {
+    let (l, k, tau) = params;
+    let n = 260;
+    let source = wide_codes(n, 611);
+    let dest = wide_codes(n, 612);
+    let cond = wide_codes(n, 613);
+
+    // TE
+    let generic = TransferEntropy::new_discrete_mle(
+        &Array1::from(source.clone()),
+        &Array1::from(dest.clone()),
+        l,
+        k,
+        tau,
+    );
+    let expected = generic.global_value();
+    assert!(expected.is_finite());
+    let inferred = TransferEntropy::te_discrete_mle(&source, &dest, l, k, tau)
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "te wide inferred");
+    let declared = TransferEntropy::te_discrete_mle(&source, &dest, l, k, tau)
+        .with_alphabet(4)
+        .global_only();
+    assert_close(
+        expected,
+        declared.global_value(),
+        "te wide invalid declared global",
+    );
+    let built = TransferEntropy::te_discrete_mle(&source, &dest, l, k, tau)
+        .with_alphabet(4)
+        .build();
+    assert_close(
+        expected,
+        built.global_value(),
+        "te wide invalid declared build",
+    );
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+
+    // CTE
+    let generic = TransferEntropy::new_cte_discrete_mle(
+        &Array1::from(source.clone()),
+        &Array1::from(dest.clone()),
+        &Array1::from(cond.clone()),
+        l,
+        k,
+        2,
+        tau,
+    );
+    let expected = generic.global_value();
+    assert!(expected.is_finite());
+    let inferred = TransferEntropy::cte_discrete_mle(&source, &dest, &cond, l, k, 2, tau)
+        .global_only()
+        .global_value();
+    assert_close(expected, inferred, "cte wide inferred");
+    let declared = TransferEntropy::cte_discrete_mle(&source, &dest, &cond, l, k, 2, tau)
+        .with_alphabet(4)
+        .global_only();
+    assert_close(
+        expected,
+        declared.global_value(),
+        "cte wide invalid declared global",
+    );
+    let built = TransferEntropy::cte_discrete_mle(&source, &dest, &cond, l, k, 2, tau)
+        .with_alphabet(4)
+        .build();
+    assert_close(
+        expected,
+        built.global_value(),
+        "cte wide invalid declared build",
+    );
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+}
+
+/// `alphabet == 0` is rejected up front and falls back safely for every dense
+/// builder entry point.
+#[test]
+fn zero_declared_alphabet_falls_back_for_all_dense_builders() {
+    let states = 3i32;
+    let x = codes(120, states, 621);
+    let y = codes(120, states, 622);
+    let z = codes(120, states, 623);
+
+    let expected =
+        MutualInformation::new_discrete_mle(&[Array1::from(x.clone()), Array1::from(y.clone())])
+            .global_value();
+    let declared = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(0)
+        .global_only();
+    assert_close(expected, declared.global_value(), "mi zero alphabet");
+    let built = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(0)
+        .build();
+    assert_close(expected, built.global_value(), "mi zero alphabet build");
+
+    let expected = MutualInformation::new_cmi_discrete_mle(
+        &[Array1::from(x.clone()), Array1::from(y.clone())],
+        &Array1::from(z.clone()),
+    )
+    .global_value();
+    let declared = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(0)
+        .global_only();
+    assert_close(expected, declared.global_value(), "cmi zero alphabet");
+    let built = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(0)
+        .build();
+    assert_close(expected, built.global_value(), "cmi zero alphabet build");
+
+    let expected = TransferEntropy::new_discrete_mle(
+        &Array1::from(x.clone()),
+        &Array1::from(y.clone()),
+        1,
+        1,
+        1,
+    )
+    .global_value();
+    let declared = TransferEntropy::te_discrete_mle(&x, &y, 1, 1, 1)
+        .with_alphabet(0)
+        .global_only();
+    assert_close(expected, declared.global_value(), "te zero alphabet");
+    let built = TransferEntropy::te_discrete_mle(&x, &y, 1, 1, 1)
+        .with_alphabet(0)
+        .build();
+    assert_close(expected, built.global_value(), "te zero alphabet build");
+
+    let expected = TransferEntropy::new_cte_discrete_mle(
+        &Array1::from(x.clone()),
+        &Array1::from(y.clone()),
+        &Array1::from(z.clone()),
+        1,
+        1,
+        1,
+        1,
+    )
+    .global_value();
+    let declared = TransferEntropy::cte_discrete_mle(&x, &y, &z, 1, 1, 1, 1)
+        .with_alphabet(0)
+        .global_only();
+    assert_close(expected, declared.global_value(), "cte zero alphabet");
+    let built = TransferEntropy::cte_discrete_mle(&x, &y, &z, 1, 1, 1, 1)
+        .with_alphabet(0)
+        .build();
+    assert_close(expected, built.global_value(), "cte zero alphabet build");
+}
+
+/// Declaring an alphabet larger than the observed support must not change
+/// entropy values or local-value parity for the `.build()` terminals.
+#[test]
+fn declared_alphabet_larger_than_support_preserves_values_and_locals() {
+    let states = 4i32;
+    let observed = 3i32;
+    let n = 300;
+    let x = codes(n, observed, 631);
+    let y = codes(n, observed, 632);
+    let z = codes(n, observed, 633);
+    let declared = (states + 8) as usize;
+
+    // MI
+    let generic =
+        MutualInformation::new_discrete_mle(&[Array1::from(x.clone()), Array1::from(y.clone())]);
+    let expected = generic.global_value();
+    let known = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(declared)
+        .global_only();
+    assert_close(expected, known.global_value(), "mi larger alphabet global");
+    let built = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(declared)
+        .build();
+    assert_close(expected, built.global_value(), "mi larger alphabet build");
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+
+    // CMI
+    let generic = MutualInformation::new_cmi_discrete_mle(
+        &[Array1::from(x.clone()), Array1::from(y.clone())],
+        &Array1::from(z.clone()),
+    );
+    let expected = generic.global_value();
+    let known = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(declared)
+        .global_only();
+    assert_close(expected, known.global_value(), "cmi larger alphabet global");
+    let built = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(declared)
+        .build();
+    assert_close(expected, built.global_value(), "cmi larger alphabet build");
+    let generic_local = generic.local_values();
+    let built_local = built.local_values();
+    assert_eq!(generic_local.len(), built_local.len());
+    for (a, b) in generic_local.iter().zip(built_local.iter()) {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+}
+
+/// Valid boundary codes (`0` and `alphabet - 1`, including a single-state
+/// alphabet) must pass validation and stay on the dense path, matching the
+/// generic constructors for both global-only and local-capable terminals.
+#[rstest]
+fn declared_alphabet_boundary_codes_match_generic(#[values(1, 2, 4, 17)] alphabet: usize) {
+    let n = 100;
+    let top = alphabet as i32 - 1;
+    let boundary = |seed: u64| -> Vec<i32> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        (0..n)
+            .map(|i| match i % 3 {
+                0 => 0,
+                1 => top,
+                _ => rng.gen_range(0..alphabet as i32),
+            })
+            .collect()
+    };
+    let x = boundary(701);
+    let y = boundary(702);
+    let z = boundary(703);
+
+    // MI
+    let generic =
+        MutualInformation::new_discrete_mle(&[Array1::from(x.clone()), Array1::from(y.clone())]);
+    let expected = generic.global_value();
+    let known = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(alphabet)
+        .global_only()
+        .global_value();
+    let built = MutualInformation::mi_discrete_mle(&[&x, &y])
+        .with_alphabet(alphabet)
+        .build();
+    assert_close(expected, known, "mi boundary global");
+    assert_close(expected, built.global_value(), "mi boundary build");
+    for (a, b) in generic
+        .local_values()
+        .iter()
+        .zip(built.local_values().iter())
+    {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+
+    // CMI
+    let generic = MutualInformation::new_cmi_discrete_mle(
+        &[Array1::from(x.clone()), Array1::from(y.clone())],
+        &Array1::from(z.clone()),
+    );
+    let expected = generic.global_value();
+    let known = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(alphabet)
+        .global_only()
+        .global_value();
+    let built = MutualInformation::cmi_discrete_mle(&[&x, &y], &z)
+        .with_alphabet(alphabet)
+        .build();
+    assert_close(expected, known, "cmi boundary global");
+    assert_close(expected, built.global_value(), "cmi boundary build");
+    for (a, b) in generic
+        .local_values()
+        .iter()
+        .zip(built.local_values().iter())
+    {
+        assert_relative_eq!(a, b, epsilon = 1e-9, max_relative = 1e-8);
+    }
+}

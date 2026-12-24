@@ -7,6 +7,7 @@ use crate::estimators::approaches::discrete::bayes::{AlphaParam, BayesEntropy};
 use crate::estimators::approaches::discrete::bonachela::BonachelaEntropy;
 use crate::estimators::approaches::discrete::chao_shen::ChaoShenEntropy;
 use crate::estimators::approaches::discrete::chao_wang_jost::ChaoWangJostEntropy;
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::grassberger::GrassbergerEntropy;
 use crate::estimators::approaches::discrete::miller_madow::MillerMadowEntropy;
 use crate::estimators::approaches::discrete::mle::DiscreteEntropy;
@@ -356,6 +357,22 @@ impl Entropy {
         DiscreteEntropy::from_slice_with_alphabet(data, alphabet)
     }
 
+    /// Global-value-only discrete MLE entropy from validated support labels and
+    /// observation counts, without owning or recounting raw observations.
+    /// Local values are unavailable on the result; cross-entropy is supported.
+    ///
+    /// ```rust
+    /// use infomeasure::estimators::approaches::discrete::DiscreteCounts;
+    /// use infomeasure::estimators::entropy::{Entropy, GlobalValue};
+    ///
+    /// let counts = DiscreteCounts::try_new(&[0, 1], &[2, 2]).unwrap();
+    /// let h = Entropy::new_discrete_from_counts(&counts).global_value();
+    /// assert!((h - 2.0_f64.ln()).abs() < 1e-12);
+    /// ```
+    pub fn new_discrete_from_counts(counts: &DiscreteCounts) -> DiscreteEntropy {
+        DiscreteEntropy::from_counts(counts)
+    }
+
     /// Create a Miller–Madow bias-corrected discrete entropy estimator.
     ///
     /// The Miller-Madow correction adds $(K-1)/(2N)$ to the MLE estimate:
@@ -366,6 +383,27 @@ impl Entropy {
     /// Supports local values (uniformly offset by the correction term).
     pub fn new_miller_madow(data: Array1<i32>) -> MillerMadowEntropy {
         MillerMadowEntropy::new(data)
+    }
+
+    /// Borrowed, global-value-only Miller–Madow estimator; avoids an N-copy of
+    /// the observations. Local values are unavailable on the result.
+    pub fn new_miller_madow_from_slice(data: &[i32]) -> MillerMadowEntropy {
+        MillerMadowEntropy::from_slice(data)
+    }
+
+    /// Borrowed, global-value-only Miller–Madow estimator with a known alphabet
+    /// (`0..alphabet`). Local values are unavailable on the result.
+    pub fn new_miller_madow_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+    ) -> MillerMadowEntropy {
+        MillerMadowEntropy::from_slice_with_alphabet(data, alphabet)
+    }
+
+    /// Global-value-only Miller–Madow estimator from validated support labels
+    /// and counts. Cross-entropy is supported; local values are unavailable.
+    pub fn new_miller_madow_from_counts(counts: &DiscreteCounts) -> MillerMadowEntropy {
+        MillerMadowEntropy::from_counts(counts)
     }
 
     /// Create a James–Stein shrinkage discrete entropy estimator.
@@ -382,6 +420,24 @@ impl Entropy {
         ShrinkEntropy::new(data)
     }
 
+    /// Borrowed, global-value-only Shrinkage estimator; avoids an N-copy of the
+    /// observations. Local values are unavailable on the result.
+    pub fn new_shrink_from_slice(data: &[i32]) -> ShrinkEntropy {
+        ShrinkEntropy::from_slice(data)
+    }
+
+    /// Borrowed, global-value-only Shrinkage estimator with a known alphabet
+    /// (`0..alphabet`). Local values are unavailable on the result.
+    pub fn new_shrink_from_slice_with_alphabet(data: &[i32], alphabet: usize) -> ShrinkEntropy {
+        ShrinkEntropy::from_slice_with_alphabet(data, alphabet)
+    }
+
+    /// Global-value-only Shrinkage estimator from validated support labels and
+    /// counts. Local values are unavailable on the result.
+    pub fn new_shrink_from_counts(counts: &DiscreteCounts) -> ShrinkEntropy {
+        ShrinkEntropy::from_counts(counts)
+    }
+
     /// Create a Grassberger (Gr88) discrete entropy estimator.
     ///
     /// Uses digamma-based bias correction per-count; supports local values.
@@ -389,11 +445,50 @@ impl Entropy {
         GrassbergerEntropy::new(data)
     }
 
+    /// Borrowed, global-value-only Grassberger estimator; avoids an N-copy of
+    /// the observations. Local values are unavailable on the result.
+    pub fn new_grassberger_from_slice(data: &[i32]) -> GrassbergerEntropy {
+        GrassbergerEntropy::from_slice(data)
+    }
+
+    /// Borrowed, global-value-only Grassberger estimator with a known alphabet
+    /// (`0..alphabet`). Local values are unavailable on the result.
+    pub fn new_grassberger_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+    ) -> GrassbergerEntropy {
+        GrassbergerEntropy::from_slice_with_alphabet(data, alphabet)
+    }
+
+    /// Global-value-only Grassberger estimator from validated support labels
+    /// and counts. Local values are unavailable on the result.
+    pub fn new_grassberger_from_counts(counts: &DiscreteCounts) -> GrassbergerEntropy {
+        GrassbergerEntropy::from_counts(counts)
+    }
+
     /// Create a Zhang discrete entropy estimator (Lozano 2017 fast formulation).
     ///
     /// Efficient series-based correction; supports local values.
     pub fn new_zhang(data: Array1<i32>) -> ZhangEntropy {
         ZhangEntropy::new(data)
+    }
+
+    /// Borrowed, global-value-only Zhang estimator; avoids an N-copy of the
+    /// observations. Local values are unavailable on the result.
+    pub fn new_zhang_from_slice(data: &[i32]) -> ZhangEntropy {
+        ZhangEntropy::from_slice(data)
+    }
+
+    /// Borrowed, global-value-only Zhang estimator with a known alphabet
+    /// (`0..alphabet`). Local values are unavailable on the result.
+    pub fn new_zhang_from_slice_with_alphabet(data: &[i32], alphabet: usize) -> ZhangEntropy {
+        ZhangEntropy::from_slice_with_alphabet(data, alphabet)
+    }
+
+    /// Global-value-only Zhang estimator from validated support labels and
+    /// counts. Local values are unavailable on the result.
+    pub fn new_zhang_from_counts(counts: &DiscreteCounts) -> ZhangEntropy {
+        ZhangEntropy::from_counts(counts)
     }
 
     /// Create a Bayesian discrete entropy estimator with Dirichlet prior.
@@ -408,11 +503,63 @@ impl Entropy {
         BayesEntropy::new(data, alpha, k_override)
     }
 
+    /// Borrowed, global-value-only Bayesian estimator preserving `alpha` and
+    /// `k_override`; avoids an N-copy of the observations.
+    pub fn new_bayes_from_slice(
+        data: &[i32],
+        alpha: AlphaParam,
+        k_override: Option<usize>,
+    ) -> BayesEntropy {
+        BayesEntropy::from_slice(data, alpha, k_override)
+    }
+
+    /// Borrowed, global-value-only Bayesian estimator with a known alphabet
+    /// (`0..alphabet`), preserving `alpha` and `k_override`.
+    pub fn new_bayes_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+        alpha: AlphaParam,
+        k_override: Option<usize>,
+    ) -> BayesEntropy {
+        BayesEntropy::from_slice_with_alphabet(data, alphabet, alpha, k_override)
+    }
+
+    /// Global-value-only Bayesian estimator from validated support labels and
+    /// counts. Cross-entropy is supported.
+    pub fn new_bayes_from_counts(
+        counts: &DiscreteCounts,
+        alpha: AlphaParam,
+        k_override: Option<usize>,
+    ) -> BayesEntropy {
+        BayesEntropy::from_counts(counts, alpha, k_override)
+    }
+
     /// Create a Bonachela (de-noised) discrete entropy estimator.
     ///
     /// Harmonic-sum based correction; global-only.
     pub fn new_bonachela(data: Array1<i32>) -> BonachelaEntropy {
         BonachelaEntropy::new(data)
+    }
+
+    /// Borrowed, global-value-only Bonachela estimator; avoids an N-copy of the
+    /// observations.
+    pub fn new_bonachela_from_slice(data: &[i32]) -> BonachelaEntropy {
+        BonachelaEntropy::from_slice(data)
+    }
+
+    /// Borrowed, global-value-only Bonachela estimator with a known alphabet
+    /// (`0..alphabet`).
+    pub fn new_bonachela_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+    ) -> BonachelaEntropy {
+        BonachelaEntropy::from_slice_with_alphabet(data, alphabet)
+    }
+
+    /// Global-value-only Bonachela estimator from validated support labels and
+    /// counts.
+    pub fn new_bonachela_from_counts(counts: &DiscreteCounts) -> BonachelaEntropy {
+        BonachelaEntropy::from_counts(counts)
     }
 
     /// Create a Chao–Shen coverage-adjusted discrete entropy estimator.
@@ -427,11 +574,53 @@ impl Entropy {
         ChaoShenEntropy::new(data)
     }
 
+    /// Borrowed, global-value-only Chao–Shen estimator; avoids an N-copy of the
+    /// observations.
+    pub fn new_chao_shen_from_slice(data: &[i32]) -> ChaoShenEntropy {
+        ChaoShenEntropy::from_slice(data)
+    }
+
+    /// Borrowed, global-value-only Chao–Shen estimator with a known alphabet
+    /// (`0..alphabet`).
+    pub fn new_chao_shen_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+    ) -> ChaoShenEntropy {
+        ChaoShenEntropy::from_slice_with_alphabet(data, alphabet)
+    }
+
+    /// Global-value-only Chao–Shen estimator from validated support labels and
+    /// counts.
+    pub fn new_chao_shen_from_counts(counts: &DiscreteCounts) -> ChaoShenEntropy {
+        ChaoShenEntropy::from_counts(counts)
+    }
+
     /// Create a Chao–Wang–Jost discrete entropy estimator.
     ///
     /// Coverage-based correction using f1, f2 singletons/doubletons; global-only.
     pub fn new_chao_wang_jost(data: Array1<i32>) -> ChaoWangJostEntropy {
         ChaoWangJostEntropy::new(data)
+    }
+
+    /// Borrowed, global-value-only Chao–Wang–Jost estimator; avoids an N-copy
+    /// of the observations.
+    pub fn new_chao_wang_jost_from_slice(data: &[i32]) -> ChaoWangJostEntropy {
+        ChaoWangJostEntropy::from_slice(data)
+    }
+
+    /// Borrowed, global-value-only Chao–Wang–Jost estimator with a known
+    /// alphabet (`0..alphabet`).
+    pub fn new_chao_wang_jost_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+    ) -> ChaoWangJostEntropy {
+        ChaoWangJostEntropy::from_slice_with_alphabet(data, alphabet)
+    }
+
+    /// Global-value-only Chao–Wang–Jost estimator from validated support labels
+    /// and counts.
+    pub fn new_chao_wang_jost_from_counts(counts: &DiscreteCounts) -> ChaoWangJostEntropy {
+        ChaoWangJostEntropy::from_counts(counts)
     }
 
     /// Create an ANSB (asymptotic NSB) discrete entropy estimator.
@@ -458,11 +647,99 @@ impl Entropy {
         AnsbEntropy::new(data, k_override, undersampled_threshold)
     }
 
+    /// Borrowed, global-value-only ANSB estimator using the default
+    /// undersampled threshold; avoids an N-copy of the observations.
+    pub fn new_ansb_from_slice(data: &[i32], k_override: Option<usize>) -> AnsbEntropy {
+        AnsbEntropy::from_slice(
+            data,
+            k_override,
+            AnsbEntropy::DEFAULT_UNDERSAMPLED_THRESHOLD,
+        )
+    }
+
+    /// Borrowed, global-value-only ANSB estimator with a known alphabet
+    /// (`0..alphabet`) and the default undersampled threshold.
+    pub fn new_ansb_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+        k_override: Option<usize>,
+    ) -> AnsbEntropy {
+        AnsbEntropy::from_slice_with_alphabet(
+            data,
+            alphabet,
+            k_override,
+            AnsbEntropy::DEFAULT_UNDERSAMPLED_THRESHOLD,
+        )
+    }
+
+    /// Borrowed, global-value-only ANSB estimator with a custom undersampled
+    /// threshold.
+    pub fn new_ansb_from_slice_with_threshold(
+        data: &[i32],
+        k_override: Option<usize>,
+        undersampled_threshold: f64,
+    ) -> AnsbEntropy {
+        AnsbEntropy::from_slice(data, k_override, undersampled_threshold)
+    }
+
+    /// Borrowed, global-value-only ANSB estimator with a known alphabet
+    /// (`0..alphabet`) and a custom undersampled threshold.
+    pub fn new_ansb_from_slice_with_alphabet_and_threshold(
+        data: &[i32],
+        alphabet: usize,
+        k_override: Option<usize>,
+        undersampled_threshold: f64,
+    ) -> AnsbEntropy {
+        AnsbEntropy::from_slice_with_alphabet(data, alphabet, k_override, undersampled_threshold)
+    }
+
+    /// Global-value-only ANSB estimator from validated support labels and
+    /// counts using the default undersampled threshold.
+    pub fn new_ansb_from_counts(counts: &DiscreteCounts, k_override: Option<usize>) -> AnsbEntropy {
+        AnsbEntropy::from_counts(
+            counts,
+            k_override,
+            AnsbEntropy::DEFAULT_UNDERSAMPLED_THRESHOLD,
+        )
+    }
+
+    /// Global-value-only ANSB estimator from validated support labels and
+    /// counts with a custom undersampled threshold.
+    pub fn new_ansb_from_counts_with_threshold(
+        counts: &DiscreteCounts,
+        k_override: Option<usize>,
+        undersampled_threshold: f64,
+    ) -> AnsbEntropy {
+        AnsbEntropy::from_counts(counts, k_override, undersampled_threshold)
+    }
+
     /// Create an NSB (Nemenman–Shafee–Bialek) discrete entropy estimator.
     ///
     /// Prior-averaged estimator via 1/K mixture and numerical integration; global-only.
     pub fn new_nsb(data: Array1<i32>, k_override: Option<usize>) -> NsbEntropy {
         NsbEntropy::new(data, k_override)
+    }
+
+    /// Borrowed, global-value-only NSB estimator; avoids an N-copy of the
+    /// observations.
+    pub fn new_nsb_from_slice(data: &[i32], k_override: Option<usize>) -> NsbEntropy {
+        NsbEntropy::from_slice(data, k_override)
+    }
+
+    /// Borrowed, global-value-only NSB estimator with a known alphabet
+    /// (`0..alphabet`).
+    pub fn new_nsb_from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+        k_override: Option<usize>,
+    ) -> NsbEntropy {
+        NsbEntropy::from_slice_with_alphabet(data, alphabet, k_override)
+    }
+
+    /// Global-value-only NSB estimator from validated support labels and
+    /// counts.
+    pub fn new_nsb_from_counts(counts: &DiscreteCounts, k_override: Option<usize>) -> NsbEntropy {
+        NsbEntropy::from_counts(counts, k_override)
     }
 
     /// Compute the joint entropy of multiple discrete variables.

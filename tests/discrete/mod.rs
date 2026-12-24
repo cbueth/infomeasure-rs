@@ -9,6 +9,7 @@ mod bayes_parity;
 mod bayes_sanity;
 mod bonachela_parity;
 mod bonachela_sanity;
+mod borrowed_counts_api;
 mod chao_shen_parity;
 mod chao_shen_sanity;
 mod chao_wang_jost_parity;
