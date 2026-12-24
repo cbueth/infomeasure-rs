@@ -4,6 +4,7 @@
 
 //! Module containing tests for kernel entropy estimators.
 mod box_kernel_gpu_test;
+mod kernel_core_parity;
 mod kernel_entropy_test;
 mod kernel_gpu_parity;
 mod kernel_joint_cross_parity;

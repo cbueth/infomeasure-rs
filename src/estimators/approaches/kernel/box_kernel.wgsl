@@ -41,10 +41,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         return;
     }
 
-    // Count neighbors within bandwidth/2 (L-infinity distance)
+    // Count neighbors within bandwidth/2 (L-infinity distance). The query is
+    // exact/inclusive like the CPU path; f32 boundary decisions can differ
+    // slightly from f64 only at values not representable in f32.
     var neighbor_count: f32 = 0.0;
     let r = bandwidth_info.value / 2.0;
-    let r_eps = r + 1e-6; // Using slightly larger epsilon for f32
     let q_base = idx * config.dim_count;
 
     // Loop through all other points
@@ -54,7 +55,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         var in_box: bool = true;
         for (var dim: u32 = 0; dim < config.dim_count; dim = dim + 1) {
             let diff = abs(points[q_base + dim] - points[n_base + dim]);
-            if (diff > r_eps) {
+            if (diff > r) {
                 in_box = false;
                 break;
             }

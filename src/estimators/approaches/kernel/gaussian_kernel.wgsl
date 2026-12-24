@@ -8,8 +8,9 @@
 //
 // Works in WHITENED space: the host transforms the points y = L^-1(x - m) so
 // the Mahalanobis distance becomes a plain Euclidean distance. The per-candidate
-// inner loop is therefore an O(dim_count) dot product and the truncation radius
-// is a data-independent constant (no precision matrix, no max_eigenvalue).
+// inner loop is therefore an O(dim_count) dot product with no radius cutoff
+// (no precision matrix, no max_eigenvalue). Values are accumulated in f32;
+// CPU evaluation uses full f64 sums.
 //
 // Points are stored in a compact flat array of N * dim_count f32 values
 // (row-major), indexed as points[i * dim_count + d], to cut upload and
@@ -20,7 +21,7 @@ struct GpuConfig {
     point_count: u32,
     dim_count: u32,
     normalization: f32,
-    adaptive_radius: f32, // fixed squared truncation bound in whitened space
+    padding: u32, // explicit padding preserving the 16-byte uniform layout
 };
 
 // Bind groups
@@ -56,17 +57,15 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
             squared_dist += diff * diff;
         }
 
-        // Check if point is within the truncation ball
-        if (squared_dist <= config.adaptive_radius) {
-            // Gaussian kernel: exp(-squared_dist / 2)
-            let term = exp(-0.5 * squared_dist);
+        // Gaussian kernel: exp(-squared_dist / 2). All points contribute
+        // (no truncation cutoff); tiny far-tail terms naturally underflow in f32.
+        let term = exp(-0.5 * squared_dist);
 
-            // Kahan summation for better precision
-            let y = term - c_density;
-            let t = density + y;
-            c_density = (t - density) - y;
-            density = t;
-        }
+        // Kahan summation for better precision
+        let y = term - c_density;
+        let t = density + y;
+        c_density = (t - density) - y;
+        density = t;
     }
 
     // Normalize the density and return it directly

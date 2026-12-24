@@ -49,7 +49,11 @@ macro_rules! impl_kernel_mi_resample {
         impl<const D_JOINT: usize, $(const $d: usize),+> Resample for $name<D_JOINT, $($d),+> {
             fn resampled(&self, method: TestMethod, rng: &mut SmallRng) -> Self {
                 let mut data = self.data.clone();
-                data[0] = resample_rows(&data[0], method, rng);
+                if let Some(first) = data.first_mut()
+                    && first.nrows() > 0
+                {
+                    *first = resample_rows(first, method, rng);
+                }
                 let mut est = Self::new(&data, self.kernel_type.clone(), self.bandwidth);
                 est.force_cpu = self.force_cpu;
                 est
@@ -96,7 +100,11 @@ macro_rules! impl_kernel_cmi_resample {
         impl<const D1: usize, $(const $d: usize),+> Resample for $name<D1, $($d),+> {
             fn resampled(&self, method: TestMethod, rng: &mut SmallRng) -> Self {
                 let mut series = self.series.clone();
-                series[0] = resample_rows(&series[0], method, rng);
+                if let Some(first) = series.first_mut()
+                    && first.nrows() > 0
+                {
+                    *first = resample_rows(first, method, rng);
+                }
                 let mut est = Self::new(
                     &series,
                     &self.cond,
@@ -250,7 +258,11 @@ impl<
     >
 {
     fn resampled(&self, method: TestMethod, rng: &mut SmallRng) -> Self {
-        let source = resample_rows(&self.source, method, rng);
+        let source = if self.source.nrows() > 0 {
+            resample_rows(&self.source, method, rng)
+        } else {
+            self.source.clone()
+        };
         let mut est = self.rebuild(&source);
         est.force_cpu = self.force_cpu;
         est
@@ -314,7 +326,11 @@ impl<
     >
 {
     fn resampled(&self, method: TestMethod, rng: &mut SmallRng) -> Self {
-        let source = resample_rows(&self.source, method, rng);
+        let source = if self.source.nrows() > 0 {
+            resample_rows(&self.source, method, rng)
+        } else {
+            self.source.clone()
+        };
         let mut est = self.rebuild(&source);
         est.force_cpu = self.force_cpu;
         est
