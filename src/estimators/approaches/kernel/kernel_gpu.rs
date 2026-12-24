@@ -26,7 +26,8 @@ struct GpuConfig {
     point_count: u32,
     dim_count: u32,
     normalization: f32,
-    adaptive_radius: f32,
+    /// Explicit padding keeping the 16-byte uniform layout required by WGSL.
+    padding: u32,
 }
 
 impl<const K: usize> KernelEntropy<K> {
@@ -37,7 +38,11 @@ impl<const K: usize> KernelEntropy<K> {
     /// the size crossover, over the dimension limit) or when packing fails.
     #[cfg(feature = "gpu")]
     pub(crate) fn try_density_job(&self) -> Option<crate::estimators::gpu::BatchJob> {
-        if self.force_cpu {
+        if self.force_cpu
+            || self.validation_error.is_some()
+            || self.n_samples == 0
+            || self.points.is_empty()
+        {
             return None;
         }
         // Size crossovers mirror kde_probability_density, resolving through
@@ -64,26 +69,23 @@ impl<const K: usize> KernelEntropy<K> {
     ) -> Result<crate::estimators::gpu::BatchJob, Box<dyn std::error::Error>> {
         use crate::estimators::gpu::{BatchJob, ShaderKind};
 
+        if self.validation_error.is_some() || self.kernel_type != "gaussian" {
+            return Err("invalid Gaussian estimator state".into());
+        }
         let n = self.points.len();
+        if n == 0 {
+            return Err("empty Gaussian estimator".into());
+        }
 
-        // Calculate normalization factor: N * sqrt(det(2πΣ_scaled))
-        let det_scaled_cov = if let Some(ref l) = self.cholesky_factor {
-            let mut diag_prod = 1.0;
-            for i in 0..K {
-                diag_prod *= l[i * (K + 1)];
-            }
-            diag_prod * diag_prod
-        } else {
-            self.std_devs
-                .iter()
-                .map(|&s| (self.bandwidth * s).powi(2))
-                .product()
-        };
-        let normalization =
-            (n as f64) * (2.0 * std::f64::consts::PI).powf(K as f64 / 2.0) * det_scaled_cov.sqrt();
-        // Whitened space ⇒ covariance identity ⇒ data-independent truncation
-        // radius (matches gaussian_kernel_density_cpu_whitened).
-        let adaptive_radius = if self.n_samples > 5000 { 36.0 } else { 64.0 };
+        // Calculate normalization factor: N * (2π)^(r/2) * |det L|, using the
+        // rank-aware transform when present (matches the CPU path).
+        let normalization_factor = self
+            .gaussian_normalization_factor()
+            .ok_or("invalid or missing Gaussian normalization")?;
+        let normalization = (n as f64) * normalization_factor;
+        if !normalization.is_finite() || normalization <= 0.0 {
+            return Err("invalid Gaussian normalization".into());
+        }
 
         let wpoints = self
             .whitened_points
@@ -102,7 +104,7 @@ impl<const K: usize> KernelEntropy<K> {
             point_count: n as u32,
             dim_count: K as u32,
             normalization: normalization as f32,
-            adaptive_radius: adaptive_radius as f32,
+            padding: 0,
         };
 
         Ok(BatchJob {
@@ -121,9 +123,20 @@ impl<const K: usize> KernelEntropy<K> {
     ) -> Result<crate::estimators::gpu::BatchJob, Box<dyn std::error::Error>> {
         use crate::estimators::gpu::{BatchJob, ShaderKind};
 
+        if self.validation_error.is_some()
+            || self.kernel_type != "box"
+            || self.points.is_empty()
+            || self.n_samples == 0
+        {
+            return Err("invalid box estimator state".into());
+        }
+
         // volume = bandwidth^K; denominator of the KDE formula.
         let volume = self.bandwidth.powi(K as i32);
         let normalization = self.n_samples as f64 * volume;
+        if !normalization.is_finite() || normalization <= 0.0 {
+            return Err("invalid box normalization".into());
+        }
 
         // Compact flat layout: N * K f32 values, row-major (points[i*K + d]).
         let mut points = Vec::with_capacity(self.points.len() * K);
@@ -141,7 +154,7 @@ impl<const K: usize> KernelEntropy<K> {
             point_count: self.points.len() as u32,
             dim_count: K as u32,
             normalization: normalization as f32,
-            adaptive_radius: 0.0, // Not used for box kernel
+            padding: 0,
         };
 
         Ok(BatchJob {
@@ -156,6 +169,9 @@ impl<const K: usize> KernelEntropy<K> {
 
     /// Computes local probability density values using a Gaussian kernel with GPU acceleration
     pub fn gaussian_kernel_density_gpu(&self) -> Array1<f64> {
+        if self.validation_error.is_some() {
+            return Array1::from_elem(self.n_samples, f64::NAN);
+        }
         // Check if dimensions are within supported range
         if K > 32 {
             return self.gaussian_kernel_density_cpu();
@@ -170,6 +186,9 @@ impl<const K: usize> KernelEntropy<K> {
 
     /// Computes local probability density values using a box kernel with GPU acceleration
     pub fn box_kernel_density_gpu(&self) -> Array1<f64> {
+        if self.validation_error.is_some() {
+            return Array1::from_elem(self.n_samples, f64::NAN);
+        }
         // Check if dimensions are within supported range
         if K > 32 {
             return self.box_kernel_density_cpu();
@@ -202,14 +221,10 @@ impl<const K: usize> KernelEntropy<K> {
     /// - For 5000 data points: ~89-131x faster, with significant gains even for low dimensions
     /// - For 10000 data points: ~87-337x faster, with the most dramatic improvements for lower dimensions
     ///
-    /// # Adaptive Radius
+    /// # Full-sum f32 evaluation
     ///
-    /// The GPU implementation uses an enhanced adaptive radius calculation to better handle
-    /// different data sizes and bandwidths:
-    /// - For large datasets (> 5000 points) with small bandwidths (< 0.5): 4σ radius
-    /// - For smaller datasets with small bandwidths (< 0.5): 5σ radius
-    /// - For large datasets with normal bandwidths: 3σ radius
-    /// - For smaller datasets with normal bandwidths: 4σ radius
+    /// The GPU implementation evaluates the full Gaussian sum with no radius
+    /// truncation, using f32 arithmetic; CPU evaluation uses f64 sums.
     ///
     /// # Fallback Behavior
     ///
@@ -221,6 +236,9 @@ impl<const K: usize> KernelEntropy<K> {
     /// - If the dimensionality exceeds 32 (current GPU implementation limitation)
     /// - If any step of the GPU calculation fails (ensures robustness)
     pub fn gaussian_kernel_local_values_gpu(&self) -> Array1<f64> {
+        if self.validation_error.is_some() {
+            return Array1::from_elem(self.n_samples, f64::NAN);
+        }
         // Check if dimensions are within supported range
         if K > 32 {
             println!(
@@ -277,6 +295,9 @@ impl<const K: usize> KernelEntropy<K> {
     /// - If the dimensionality exceeds 32 (current GPU implementation limitation)
     /// - If any step of the GPU calculation fails (ensures robustness)
     pub fn box_kernel_local_values_gpu(&self) -> Array1<f64> {
+        if self.validation_error.is_some() {
+            return Array1::from_elem(self.n_samples, f64::NAN);
+        }
         // Check if dimensions are within supported range
         if K > 32 {
             println!(
@@ -308,7 +329,7 @@ impl<const K: usize> KernelEntropy<K> {
     ///
     /// # Implementation Details
     ///
-    /// - Uses an adaptive radius calculation based on data size and bandwidth
+    /// - Evaluates the full Gaussian kernel sum (no truncation) in f32
     /// - Applies dimension-dependent normalization to the results
     /// - Uses a WGSL compute shader for parallel processing
     /// - Handles numerical stability with Kahan summation for higher dimensions
@@ -360,6 +381,9 @@ pub(crate) fn try_density_batch(
         dyn crate::estimators::approaches::kernel::kernel_estimator::DensityJobSource,
     >],
 ) -> Option<Vec<Array1<f64>>> {
+    if sources.is_empty() || sources.iter().any(|s| !s.is_valid()) {
+        return None;
+    }
     let ctx = GpuContext::get()?;
     let mut jobs = Vec::with_capacity(sources.len());
     for s in sources {

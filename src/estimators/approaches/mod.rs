@@ -83,5 +83,5 @@ pub use expfam::tsallis::TsallisEntropy;
 pub use expfam::utils::KsgType;
 
 // Kernel and Ordinal
-pub use kernel::KernelEntropy;
+pub use kernel::{KernelEntropy, KernelError};
 pub use ordinal::ordinal_estimator::OrdinalEntropy;
