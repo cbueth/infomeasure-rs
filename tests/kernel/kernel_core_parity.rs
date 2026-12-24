@@ -120,7 +120,7 @@ fn box_duplicates_grid_and_zero_density_cross() {
     );
     assert_relative_eq!(
         dup.global_value(),
-        -0.6931471805599453,
+        -std::f64::consts::LN_2,
         epsilon = 1e-12,
         max_relative = 1e-12
     );
