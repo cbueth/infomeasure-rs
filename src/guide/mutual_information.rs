@@ -162,7 +162,9 @@
 //! is known and only the average is needed,
 //! [`mi_discrete_mle`](crate::estimators::mutual_information::MutualInformation::mi_discrete_mle)
 //! is a timing-optimised alternative: it borrows the raw code columns, skips the
-//! alphabet scan with `with_alphabet`, and drops the retained inputs with
+//! min/max alphabet scan with `with_alphabet` (codes are validated against the
+//! declared range, with an automatic fallback to the inferred path if any code
+//! is out of range), and drops the retained inputs with
 //! `global_only`. It falls back to the generic estimator for large joint
 //! alphabets, so values are unchanged. See
 //! [Performance Benchmarks](super::benchmarks#dense-direct-paths-and-the-known-alphabet-builder).

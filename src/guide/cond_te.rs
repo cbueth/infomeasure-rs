@@ -139,8 +139,10 @@
 //! is the timing-optimised counterpart of
 //! [`new_cte_discrete_mle`](crate::estimators::transfer_entropy::TransferEntropy::new_cte_discrete_mle):
 //! it borrows the raw code columns, builds the history embeddings inline, skips
-//! the alphabet scan with `with_alphabet`, and drops the retained inputs with
-//! `global_only`. Because the discrete joint alphabet grows quickly with the
+//! the min/max alphabet scan with `with_alphabet` (codes are validated against
+//! the declared range, with an automatic fallback to the inferred path if any
+//! code is out of range), and drops the retained inputs with `global_only`.
+//! Because the discrete joint alphabet grows quickly with the
 //! conditioning history ($base^4$ for CTE), the joint is counted densely while it
 //! is small relative to the sample count and as a hash map otherwise (identical
 //! values, only the speed differs — see

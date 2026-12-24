@@ -67,6 +67,7 @@ pub mod transfer_entropy;
 pub mod utils;
 
 // Re-export commonly used types for external access
+pub use approaches::discrete::{DiscreteCounts, DiscreteCountsError};
 pub use approaches::expfam::kozachenko_leonenko::KozachenkoLeonenkoEntropy;
 pub use approaches::expfam::ksg::KsgType;
 pub use entropy::Entropy;

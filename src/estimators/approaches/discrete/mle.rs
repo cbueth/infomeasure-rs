@@ -3,6 +3,7 @@ use crate::estimators::doc_macros::doc_snippets;
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{
@@ -64,6 +65,31 @@ impl DiscreteEntropy {
         }
     }
 
+    /// Global-value-only construction from validated support labels and counts.
+    ///
+    /// Avoids owning or recounting raw observations. Local values are
+    /// unavailable on the result; cross-entropy is still supported:
+    ///
+    /// ```rust
+    /// use infomeasure::estimators::approaches::discrete::DiscreteCounts;
+    /// use infomeasure::estimators::approaches::discrete::mle::DiscreteEntropy;
+    /// use infomeasure::estimators::traits::CrossEntropy;
+    ///
+    /// let p = DiscreteCounts::try_new(&[0, 1], &[3, 1]).unwrap();
+    /// let q = DiscreteCounts::try_new(&[0, 1], &[1, 3]).unwrap();
+    /// let ce = DiscreteEntropy::from_counts(&p).cross_entropy(&DiscreteEntropy::from_counts(&q));
+    /// assert!(ce > 0.0);
+    /// ```
+    pub fn from_counts(counts: &DiscreteCounts) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_labeled_counts(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+        }
+    }
+
     /// Build a vector of DiscreteEntropy estimators, one per row of a 2D array.
     pub fn from_rows(data: Array2<i32>) -> Vec<Self> {
         #[cfg(feature = "gpu")]
@@ -108,7 +134,13 @@ impl GlobalValue for DiscreteEntropy {
 
 impl LocalValues for DiscreteEntropy {
     /// Calculate local entropy values for each element in the dataset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if built from a borrowed slice or precomputed counts (no
+    /// per-sample sequence retained); check [`OptionalLocalValues::supports_local`].
     fn local_values(&self) -> Array1<f64> {
+        self.dataset.require_local_data("MLE");
         // Map each value to its probability: local = -ln p(x)
         let p_local = self.dataset.map_probs();
         -p_local.mapv(f64::ln)
@@ -171,7 +203,9 @@ impl OptionalLocalValues for DiscreteEntropy {
     }
     fn local_values_opt(&self) -> Result<Array1<f64>, &'static str> {
         if !self.dataset.has_data {
-            return Err("local values need owned data; built from a borrowed slice");
+            return Err(
+                "local values need owned data; built from a borrowed slice or precomputed counts",
+            );
         }
         Ok(self.local_values())
     }

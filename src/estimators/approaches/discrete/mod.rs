@@ -49,6 +49,7 @@
 //! - [Hausser & Strimmer, 2009](crate::guide::references#hausser2009)
 //! - [Nemenman et al., 2002](crate::guide::references#nsb2002)
 
+pub mod counts;
 pub mod discrete_utils;
 #[cfg(feature = "gpu")]
 pub mod mle_gpu;
@@ -56,6 +57,7 @@ pub mod mle_gpu;
 mod dense_cmi;
 mod dense_mi;
 
+pub use counts::{DiscreteCounts, DiscreteCountsError};
 pub use dense_cmi::{DenseCmiBuilder, DenseCmiGlobal};
 pub use dense_mi::{DenseMiBuilder, DenseMiGlobal};
 

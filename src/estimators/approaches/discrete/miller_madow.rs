@@ -3,6 +3,7 @@ use crate::estimators::doc_macros::doc_snippets;
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{
@@ -47,6 +48,36 @@ impl MillerMadowEntropy {
         Self { dataset }
     }
 
+    /// Borrowed, global-value-only variant of [`MillerMadowEntropy::new`] that
+    /// avoids an N-copy of the observations. Local values are unavailable on
+    /// the result.
+    pub fn from_slice(data: &[i32]) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram(data),
+        }
+    }
+
+    /// Borrowed, global-value-only variant with a known alphabet (`0..alphabet`);
+    /// falls back to the general borrowed histogram if a code is out of range.
+    /// Local values are unavailable on the result.
+    pub fn from_slice_with_alphabet(data: &[i32], alphabet: usize) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_with_alphabet(data, alphabet),
+        }
+    }
+
+    /// Global-value-only construction from validated support labels and counts.
+    /// Local values are unavailable on the result; cross-entropy is supported.
+    pub fn from_counts(counts: &DiscreteCounts) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_labeled_counts(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+        }
+    }
+
     /// Build a vector of MillerMadowEntropy estimators, one per row of a 2D array.
     pub fn from_rows(data: Array2<i32>) -> Vec<Self> {
         rows_as_vec(data).into_iter().map(Self::new).collect()
@@ -73,7 +104,11 @@ impl GlobalValue for MillerMadowEntropy {
 }
 
 impl LocalValues for MillerMadowEntropy {
+    /// # Panics
+    ///
+    /// Panics if built from a borrowed slice or precomputed counts.
     fn local_values(&self) -> Array1<f64> {
+        self.dataset.require_local_data("Miller-Madow");
         let corr = self.correction();
         // Local MLE values $= -\ln p(x)$; add global MM correction uniformly
         let p_local = self.dataset.map_probs();
@@ -127,9 +162,14 @@ impl JointEntropy for MillerMadowEntropy {
 
 impl OptionalLocalValues for MillerMadowEntropy {
     fn supports_local(&self) -> bool {
-        true
+        self.dataset.has_data
     }
     fn local_values_opt(&self) -> Result<Array1<f64>, &'static str> {
+        if !self.dataset.has_data {
+            return Err(
+                "local values need owned data; built from a borrowed slice or precomputed counts",
+            );
+        }
         Ok(self.local_values())
     }
 }

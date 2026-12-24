@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use ndarray::{Array1, Array2};
 
+use crate::estimators::approaches::discrete::counts::DiscreteCounts;
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::discrete_utils::{DiscreteDataset, rows_as_vec};
 use crate::estimators::traits::{
@@ -102,6 +103,51 @@ impl BayesEntropy {
         }
     }
 
+    /// Borrowed, global-value-only variant of [`BayesEntropy::new`] that avoids
+    /// an N-copy of the observations, preserving `alpha` and `k_override`.
+    pub fn from_slice(data: &[i32], alpha: AlphaParam, k_override: Option<usize>) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_without_dist(data),
+            alpha,
+            k_override,
+        }
+    }
+
+    /// Borrowed, global-value-only variant with a known alphabet (`0..alphabet`);
+    /// falls back to the general borrowed histogram if a code is out of range.
+    pub fn from_slice_with_alphabet(
+        data: &[i32],
+        alphabet: usize,
+        alpha: AlphaParam,
+        k_override: Option<usize>,
+    ) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_borrowed_histogram_with_alphabet_without_dist(
+                data, alphabet,
+            ),
+            alpha,
+            k_override,
+        }
+    }
+
+    /// Global-value-only construction from validated support labels and counts.
+    /// Cross-entropy is supported.
+    pub fn from_counts(
+        counts: &DiscreteCounts,
+        alpha: AlphaParam,
+        k_override: Option<usize>,
+    ) -> Self {
+        Self {
+            dataset: DiscreteDataset::from_labeled_counts_without_dist(
+                counts.labels(),
+                counts.counts(),
+                counts.total(),
+            ),
+            alpha,
+            k_override,
+        }
+    }
+
     /// Build a vector of BayesEntropy estimators, one per row of a 2D array.
     pub fn from_rows(data: Array2<i32>, alpha: AlphaParam, k_override: Option<usize>) -> Vec<Self> {
         rows_as_vec(data)
@@ -179,6 +225,7 @@ impl JointEntropy for BayesEntropy {
 
 impl LocalValues for BayesEntropy {
     fn local_values(&self) -> Array1<f64> {
+        self.dataset.require_local_data("Bayes");
         Array1::zeros(0)
     }
 }
