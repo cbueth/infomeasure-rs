@@ -8,7 +8,7 @@
 
 //! <div class="warning">
 //!
-//! **v0.7.1 — Now available!**
+//! **v0.8.0 — Now available!**
 //!
 //! All core features of the
 //! [infomeasure Python package](https://github.com/cbueth/infomeasure)

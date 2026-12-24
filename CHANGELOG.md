@@ -1,10 +1,14 @@
 # Changelog
 
-## [0.7.1](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.7.1) - 2026-12-22
+## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-24
 
 ### ❤️ Thanks to all contributors! ❤️
 
 @cbueth
+
+### 📈 Enhancement
+
+- feat(discrete): add borrowed and counts constructors [[#131](https://codeberg.org/cbueth/infomeasure-rs/pulls/131)]
 
 ### 📚 Documentation
 
