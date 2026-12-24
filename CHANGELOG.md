@@ -19,6 +19,10 @@
 
 - chore(deps): tidy Cargo.toml dependency manifest [[#130](https://codeberg.org/cbueth/infomeasure-rs/pulls/130)]
 
+### Misc
+
+- fix(kernel): align box and Gaussian parity with Python [[#132](https://codeberg.org/cbueth/infomeasure-rs/pulls/132)]
+
 ## [0.7.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.7.0) - 2026-11-16
 
 ### ❤️ Thanks to all contributors! ❤️
