@@ -853,6 +853,9 @@ impl Entropy {
     /// acceleration for datasets with 4000 or more points on integrated GPUs
     /// (1000 on discrete cards), providing significant performance improvements
     /// for large datasets.
+    ///
+    /// Compatibility constructor: invalid input yields deferred validation state
+    /// and NaN evaluation; use [`Entropy::try_new_kernel`] for a `Result`.
     pub fn new_kernel(
         data: impl Into<kernel::KernelData>,
         bandwidth: f64,
@@ -885,8 +888,12 @@ impl Entropy {
     /// These are built-in defaults, tunable per machine with
     /// `INFOMEASURE_GPU_MIN_GAUSSIAN` and `INFOMEASURE_GPU_MIN_BOX`.
     ///
-    /// The Gaussian kernel with GPU acceleration uses an enhanced adaptive radius
-    /// calculation, especially for small bandwidths (< 0.5).
+    /// Gaussian evaluation uses the full kernel sum (no radius truncation) on
+    /// both CPU (f64) and GPU (f32).
+    ///
+    /// This compatibility constructor never panics on invalid input; errors are
+    /// retained as a deferred validation state (evaluation yields NaN). Use
+    /// [`Entropy::try_new_kernel_with_type`] for a structured `Result`.
     pub fn new_kernel_with_type(
         data: impl Into<kernel::KernelData>,
         kernel_type: String,
@@ -912,6 +919,9 @@ impl Entropy {
     /// acceleration for datasets with 4000 or more points on integrated GPUs
     /// (1000 on discrete cards), providing significant performance improvements
     /// for large datasets and high-dimensional data.
+    ///
+    /// Compatibility constructor: invalid input yields deferred validation state
+    /// and NaN evaluation; use [`Entropy::try_nd_kernel`] for a `Result`.
     pub fn nd_kernel<const K: usize>(
         data: impl Into<kernel::KernelData>,
         bandwidth: f64,
@@ -945,14 +955,71 @@ impl Entropy {
     /// These are built-in defaults, tunable per machine with
     /// `INFOMEASURE_GPU_MIN_GAUSSIAN` and `INFOMEASURE_GPU_MIN_BOX`.
     ///
-    /// The GPU implementation is particularly beneficial for high-dimensional data,
-    /// where it can complete calculations that would timeout on the CPU.
+    /// The Kernel evaluation uses full sums with no radius truncation; GPU
+    /// arithmetic is f32 while CPU is f64.
+    ///
+    /// Compatibility constructor: invalid input yields deferred validation state
+    /// and NaN evaluation; use [`Entropy::try_nd_kernel_with_type`] for a `Result`.
     pub fn nd_kernel_with_type<const K: usize>(
         data: impl Into<kernel::KernelData>,
         kernel_type: String,
         bandwidth: f64,
     ) -> kernel::KernelEntropy<K> {
         kernel::KernelEntropy::new_with_kernel_type(data, kernel_type, bandwidth)
+    }
+
+    /// Fallible constructor for a 1D kernel entropy estimator with the default
+    /// box kernel. See [`kernel::KernelEntropy::try_new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel::KernelError`] for invalid configuration or data.
+    pub fn try_new_kernel(
+        data: impl Into<kernel::KernelData>,
+        bandwidth: f64,
+    ) -> Result<kernel::KernelEntropy<1>, kernel::KernelError> {
+        kernel::KernelEntropy::try_new(data, bandwidth)
+    }
+
+    /// Fallible constructor for a 1D kernel entropy estimator with a specified
+    /// kernel type. See [`kernel::KernelEntropy::try_new_with_kernel_type`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel::KernelError`] for invalid configuration or data.
+    pub fn try_new_kernel_with_type(
+        data: impl Into<kernel::KernelData>,
+        kernel_type: String,
+        bandwidth: f64,
+    ) -> Result<kernel::KernelEntropy<1>, kernel::KernelError> {
+        kernel::KernelEntropy::try_new_with_kernel_type(data, kernel_type, bandwidth)
+    }
+
+    /// Fallible constructor for an N-dimensional kernel entropy estimator with
+    /// the default box kernel. See [`kernel::KernelEntropy::try_new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel::KernelError`] for invalid configuration or data.
+    pub fn try_nd_kernel<const K: usize>(
+        data: impl Into<kernel::KernelData>,
+        bandwidth: f64,
+    ) -> Result<kernel::KernelEntropy<K>, kernel::KernelError> {
+        kernel::KernelEntropy::try_new(data, bandwidth)
+    }
+
+    /// Fallible constructor for an N-dimensional kernel entropy estimator with
+    /// a specified kernel type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`kernel::KernelError`] for invalid configuration or data.
+    pub fn try_nd_kernel_with_type<const K: usize>(
+        data: impl Into<kernel::KernelData>,
+        kernel_type: String,
+        bandwidth: f64,
+    ) -> Result<kernel::KernelEntropy<K>, kernel::KernelError> {
+        kernel::KernelEntropy::try_new_with_kernel_type(data, kernel_type, bandwidth)
     }
 }
 
