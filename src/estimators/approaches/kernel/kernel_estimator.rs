@@ -114,6 +114,7 @@ use ndarray_stats::CorrelationExt;
 /// evaluation. No user-supplied input should panic; invalid data, configuration
 /// or degenerate Gaussian covariance is reported through this type instead.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum KernelError {
     /// Bandwidth must be a finite positive number.
     InvalidBandwidth {
@@ -163,6 +164,77 @@ pub enum KernelError {
     },
     /// A query call was given zero points.
     EmptyQueryPoints,
+    /// The runtime-dimensional API supports dimensions `1..=32` per density
+    /// space; the requested space has more columns.
+    UnsupportedDimension {
+        /// Total number of columns in the rejected density space.
+        dimension: usize,
+    },
+    /// A worker policy requested an invalid worker count (`0`).
+    InvalidWorkers {
+        /// Rejected worker count.
+        workers: usize,
+    },
+    /// Building or entering a scoped Rayon worker pool failed.
+    WorkerPoolFailed {
+        /// Requested worker count.
+        workers: usize,
+        /// Underlying thread-pool construction detail.
+        detail: String,
+    },
+    /// The Gaussian eigenvalue threshold must be finite and non-negative.
+    InvalidEigenThreshold {
+        /// Rejected threshold value.
+        threshold: f64,
+    },
+    /// A variable/condition group supplied fewer non-empty blocks than required.
+    TooFewVariables {
+        /// Minimum number of blocks required.
+        minimum: usize,
+        /// Number of blocks actually supplied.
+        actual: usize,
+    },
+    /// One input block has zero columns.
+    EmptyColumns {
+        /// Index of the offending block within its group.
+        block: usize,
+    },
+    /// Input blocks or time series have mismatched sample counts.
+    RowCountMismatch {
+        /// Row count of the first block.
+        expected: usize,
+        /// Row count of the mismatching block.
+        actual: usize,
+    },
+    /// Embedding histories or step size are not positive.
+    InvalidHistory {
+        /// Requested source history length.
+        src_hist: usize,
+        /// Requested destination history length.
+        dest_hist: usize,
+        /// Requested condition history length.
+        cond_hist: usize,
+        /// Requested step size.
+        step: usize,
+    },
+    /// Embedding delay/row arithmetic overflowed `usize`.
+    HistoryOverflow,
+    /// Embedded space dimension arithmetic overflowed `usize`.
+    DimensionOverflow,
+    /// The embedding delay is not smaller than the time-series length.
+    HistoryTooLong {
+        /// Number of available samples.
+        n_samples: usize,
+        /// Required delay `max(history) * step`.
+        max_delay: usize,
+    },
+    /// Internal column-plan indexing fell outside validated bounds.
+    IndexOutOfBounds {
+        /// Offending row index.
+        row: usize,
+        /// Offending column index.
+        column: usize,
+    },
 }
 
 impl fmt::Display for KernelError {
@@ -202,6 +274,55 @@ impl fmt::Display for KernelError {
                 )
             }
             Self::EmptyQueryPoints => write!(f, "query points must not be empty"),
+            Self::UnsupportedDimension { dimension } => write!(
+                f,
+                "kernel runtime API supports 1..=32 dimensions per space, got {dimension}"
+            ),
+            Self::InvalidWorkers { workers } => {
+                write!(f, "kernel worker count must be at least 1, got {workers}")
+            }
+            Self::WorkerPoolFailed { workers, detail } => write!(
+                f,
+                "failed to create scoped worker pool with {workers} workers: {detail}"
+            ),
+            Self::InvalidEigenThreshold { threshold } => write!(
+                f,
+                "Gaussian eigenvalue threshold must be finite and non-negative, got {threshold}"
+            ),
+            Self::TooFewVariables { minimum, actual } => write!(
+                f,
+                "kernel runtime requires at least {minimum} variable block(s), got {actual}"
+            ),
+            Self::EmptyColumns { block } => {
+                write!(f, "kernel input block {block} has zero columns")
+            }
+            Self::RowCountMismatch { expected, actual } => write!(
+                f,
+                "input row counts must match: expected {expected}, got {actual}"
+            ),
+            Self::InvalidHistory {
+                src_hist,
+                dest_hist,
+                cond_hist,
+                step,
+            } => write!(
+                f,
+                "history lengths and step size must be positive integers \
+                 (src_hist={src_hist}, dest_hist={dest_hist}, cond_hist={cond_hist}, step={step})"
+            ),
+            Self::HistoryOverflow => write!(f, "embedding history/step arithmetic overflowed"),
+            Self::DimensionOverflow => write!(f, "embedded dimension arithmetic overflowed"),
+            Self::HistoryTooLong {
+                n_samples,
+                max_delay,
+            } => write!(
+                f,
+                "embedding history demands max_delay={max_delay} but only {n_samples} samples are available"
+            ),
+            Self::IndexOutOfBounds { row, column } => write!(
+                f,
+                "kernel column plan index ({row}, {column}) is out of bounds"
+            ),
         }
     }
 }
@@ -232,6 +353,11 @@ pub struct GaussianTransform<const K: usize> {
 }
 
 type CteObservations = (Array2<f64>, Array2<f64>, Array2<f64>, Array2<f64>);
+
+/// Default absolute covariance-eigenvalue threshold matching the Python
+/// reference (`1e-10`). Shared by the const-K engine and the runtime API
+/// (re-exported as `kernel::runtime::DEFAULT_GAUSSIAN_EIGEN_THRESHOLD`).
+pub const DEFAULT_GAUSSIAN_EIGEN_THRESHOLD: f64 = 1.0e-10;
 
 /// Prepared Gaussian kernel state produced by full-rank or rank-reduced models.
 struct GaussianParts<const K: usize> {
@@ -538,7 +664,7 @@ impl<
         if densities_invalid(&[&p_yp], n) {
             return None;
         }
-        let yf_yp_views = [yf.view(), yp.view()];
+        let yf_yp_views = [yp.view(), yf.view()];
         let yf_yp = concatenate_columns(&yf_yp_views)?;
         let mut yf_yp_est = self.new_est::<D_YF_YP>(yf_yp);
         yf_yp_est.set_force_cpu(self.force_cpu);
@@ -580,7 +706,7 @@ impl<
             {
                 return f64::NAN;
             }
-            let joint_views = [yf.view(), xp.view(), yp.view()];
+            let joint_views = [xp.view(), yp.view(), yf.view()];
             let joint_all = match concatenate_columns(&joint_views) {
                 Some(data) => data,
                 None => return f64::NAN,
@@ -746,9 +872,9 @@ impl<
             None => return nan_vector(n_hint),
         };
         let n = yf.nrows();
-        let joint_views = [yf.view(), xp.view(), yp.view()];
+        let joint_views = [xp.view(), yp.view(), yf.view()];
         let xp_yp_views = [xp.view(), yp.view()];
-        let yf_yp_views = [yf.view(), yp.view()];
+        let yf_yp_views = [yp.view(), yf.view()];
         let joint_all = match concatenate_columns(&joint_views) {
             Some(data) => data,
             None => return nan_vector(n),
@@ -976,7 +1102,7 @@ impl<
         if densities_invalid(&[&p_yp_zp], n) {
             return None;
         }
-        let yf_yp_zp_views = [yf.view(), yp.view(), zp.view()];
+        let yf_yp_zp_views = [yp.view(), yf.view(), zp.view()];
         let yf_yp_zp = concatenate_columns(&yf_yp_zp_views)?;
         let mut yf_yp_zp_est = self.new_est::<D_YF_YP_ZP>(yf_yp_zp);
         yf_yp_zp_est.set_force_cpu(self.force_cpu);
@@ -1024,7 +1150,7 @@ impl<
             {
                 return f64::NAN;
             }
-            let joint_views = [yf.view(), xp.view(), yp.view(), zp.view()];
+            let joint_views = [xp.view(), yp.view(), yf.view(), zp.view()];
             let joint_all = match concatenate_columns(&joint_views) {
                 Some(data) => data,
                 None => return f64::NAN,
@@ -1206,10 +1332,10 @@ impl<
             None => return nan_vector(n_hint),
         };
         let n = yf.nrows();
-        let joint_views = [yf.view(), xp.view(), yp.view(), zp.view()];
+        let joint_views = [xp.view(), yp.view(), yf.view(), zp.view()];
         let xp_yp_zp_views = [xp.view(), yp.view(), zp.view()];
         let yp_zp_views = [yp.view(), zp.view()];
-        let yf_yp_zp_views = [yf.view(), yp.view(), zp.view()];
+        let yf_yp_zp_views = [yp.view(), yf.view(), zp.view()];
         let joint_all = match concatenate_columns(&joint_views) {
             Some(data) => data,
             None => return nan_vector(n),
@@ -1941,6 +2067,30 @@ impl<const K: usize> JointEntropy for KernelEntropy<K> {
     }
 }
 impl<const K: usize> KernelEntropy<K> {
+    /// Internal constructor used by the runtime-dimensional API. It builds the
+    /// const-K density engine directly from already validated, finite points
+    /// without materialising an intermediate `Array2` matrix.
+    pub(crate) fn try_from_points_with_runtime_config(
+        points: Vec<[f64; K]>,
+        kernel_type: &str,
+        bandwidth: f64,
+        eigen_threshold: f64,
+    ) -> Result<Self, KernelError> {
+        validate_bandwidth(bandwidth)?;
+        normalize_kernel_type(kernel_type)?;
+        if !eigen_threshold.is_finite() || eigen_threshold < 0.0 {
+            return Err(KernelError::InvalidEigenThreshold {
+                threshold: eigen_threshold,
+            });
+        }
+        if points.is_empty() {
+            return Err(KernelError::EmptyData);
+        }
+        let (estimator, result) =
+            Self::build_from_points_with_threshold(points, kernel_type, bandwidth, eigen_threshold);
+        result.map(|()| estimator)
+    }
+
     /// Creates a new KernelEntropy estimator with the default "box" kernel
     ///
     /// # Arguments
@@ -2145,12 +2295,35 @@ impl<const K: usize> KernelEntropy<K> {
         kernel_type: &str,
         bandwidth: f64,
     ) -> (Self, Result<(), KernelError>) {
+        Self::build_from_points_with_threshold(
+            points,
+            kernel_type,
+            bandwidth,
+            DEFAULT_GAUSSIAN_EIGEN_THRESHOLD,
+        )
+    }
+
+    fn build_from_points_with_threshold(
+        points: Vec<[f64; K]>,
+        kernel_type: &str,
+        bandwidth: f64,
+        eigen_threshold: f64,
+    ) -> (Self, Result<(), KernelError>) {
         let n_samples = points.len();
         let (means, std_devs) = Self::compute_means_and_std_devs(&points);
         let raw_kernel_lower = kernel_type.to_lowercase();
         let tree_result = KdTreeKernel::<K>::new_from_slice(&points);
-        let config_result =
-            validate_bandwidth(bandwidth).and_then(|()| normalize_kernel_type(kernel_type));
+        let config_result = validate_bandwidth(bandwidth)
+            .and_then(|()| normalize_kernel_type(kernel_type))
+            .and_then(|kernel| {
+                if eigen_threshold.is_finite() && eigen_threshold >= 0.0 {
+                    Ok(kernel)
+                } else {
+                    Err(KernelError::InvalidEigenThreshold {
+                        threshold: eigen_threshold,
+                    })
+                }
+            });
         let normalized_kernel = match config_result {
             Ok(kernel) => kernel,
             Err(error) => {
@@ -2201,7 +2374,7 @@ impl<const K: usize> KernelEntropy<K> {
         };
 
         if normalized_kernel == "gaussian" {
-            match Self::build_gaussian_parts(&points, &means, bandwidth) {
+            match Self::build_gaussian_parts(&points, &means, bandwidth, eigen_threshold) {
                 Ok(parts) => {
                     let estimator = Self {
                         points,
@@ -2267,6 +2440,7 @@ impl<const K: usize> KernelEntropy<K> {
         points: &[[f64; K]],
         means: &[f64; K],
         bandwidth: f64,
+        eigen_threshold: f64,
     ) -> Result<GaussianParts<K>, KernelError> {
         let n_samples = points.len();
         if n_samples < 2 {
@@ -2300,7 +2474,7 @@ impl<const K: usize> KernelEntropy<K> {
             order.sort_by(|&a, &b| eigenvalues[b].total_cmp(&eigenvalues[a]));
             let retained: Vec<usize> = order
                 .into_iter()
-                .filter(|&idx| eigenvalues[idx] > 1.0e-10)
+                .filter(|&idx| eigenvalues[idx] > eigen_threshold)
                 .collect();
             if retained.is_empty() {
                 return Err(KernelError::EffectiveRankZero);
@@ -2322,7 +2496,10 @@ impl<const K: usize> KernelEntropy<K> {
             Self::build_full_rank_gaussian_parts(points, means, &cov, bandwidth, max_scaled)
         } else {
             let variance = cov[[0, 0]];
-            if !variance.is_finite() || variance <= 0.0 {
+            // Univariate Gaussian policy mirrors the multivariate rule (and the
+            // Python reference's absolute eigen-threshold policy): a variance at
+            // or below `eigen_threshold` is rank zero, not only exact zero/negative.
+            if !variance.is_finite() || variance <= eigen_threshold {
                 return Err(KernelError::EffectiveRankZero);
             }
             let max_scaled = variance * bandwidth * bandwidth;
@@ -2991,6 +3168,42 @@ impl<const K: usize> KernelEntropy<K> {
             densities[i] = sum_k / normalization;
         }
         Ok(densities)
+    }
+
+    /// Fallible self-density evaluation used by the runtime-dimensional API.
+    ///
+    /// It keeps the same GPU gating and `force_cpu` behavior as
+    /// [`Self::kde_probability_density`], but returns structured errors instead
+    /// of silently converting a failed CPU evaluation into a NaN array. If a GPU
+    /// path falls back internally to a NaN result, the fallible CPU path is
+    /// re-run to surface the underlying [`KernelError`].
+    pub(crate) fn try_kde_probability_density(&self) -> Result<Array1<f64>, KernelError> {
+        self.check_validation()?;
+        #[cfg(feature = "gpu")]
+        if !self.force_cpu {
+            use crate::estimators::gpu::{gpu_min_points_box, gpu_min_points_gaussian};
+            let gpu_density = if self.kernel_type == "box" && self.n_samples >= gpu_min_points_box()
+            {
+                Some(self.box_kernel_density_gpu())
+            } else if self.kernel_type == "gaussian" && self.n_samples >= gpu_min_points_gaussian()
+            {
+                Some(self.gaussian_kernel_density_gpu())
+            } else {
+                None
+            };
+            if let Some(density) = gpu_density
+                && !density.iter().any(|value| value.is_nan())
+            {
+                return Ok(density);
+            }
+        }
+        match self.kernel_type.as_str() {
+            "box" => self.try_box_density_at_points(&self.points),
+            "gaussian" => self.try_gaussian_density_at_points(&self.points),
+            other => Err(KernelError::UnsupportedKernel {
+                kernel_type: other.to_string(),
+            }),
+        }
     }
 
     /// Computes local probability density values for each data point

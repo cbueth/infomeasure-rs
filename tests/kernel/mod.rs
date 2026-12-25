@@ -10,3 +10,4 @@ mod kernel_gpu_parity;
 mod kernel_joint_cross_parity;
 mod kernel_mi_te_parity;
 mod kernel_optimization_test;
+mod kernel_runtime_api;

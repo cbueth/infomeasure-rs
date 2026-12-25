@@ -59,6 +59,13 @@
 mod kernel_estimator; // core kernel entropy implementation
 pub use kernel_estimator::*; // re-export KernelEntropy, KernelData, etc.
 
+pub mod runtime; // runtime-dimensional dedicated kernel measure API
+pub use runtime::{
+    EmbeddingSpec, KernelConfig, KernelKind, MAX_DIMENSION, MeasureResult, OutputRequest,
+    WorkerPolicy, conditional_mutual_information, conditional_transfer_entropy, cross_entropy,
+    entropy, mutual_information, transfer_entropy,
+};
+
 // Include the GPU implementations when the gpu feature flag is enabled
 #[cfg(feature = "gpu")]
 pub mod kernel_gpu;

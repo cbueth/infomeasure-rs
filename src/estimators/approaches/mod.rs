@@ -83,5 +83,8 @@ pub use expfam::tsallis::TsallisEntropy;
 pub use expfam::utils::KsgType;
 
 // Kernel and Ordinal
-pub use kernel::{KernelEntropy, KernelError};
+pub use kernel::{
+    DEFAULT_GAUSSIAN_EIGEN_THRESHOLD, EmbeddingSpec, KernelConfig, KernelEntropy, KernelError,
+    KernelKind, MAX_DIMENSION, MeasureResult, OutputRequest, WorkerPolicy,
+};
 pub use ordinal::ordinal_estimator::OrdinalEntropy;
