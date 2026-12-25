@@ -9,7 +9,7 @@
 //! the const-generic [`KernelEntropy<K>`] engine as the hot density/tree/
 //! covariance implementation, but dispatches each density space's runtime
 //! dimension **once** through a single shared `K = 1..=32` match to a
-//! type-erased [`RuntimeSpace`] handle. Measure formulas and dynamic TE/CTE
+//! type-erased runtime-space handle. Measure formulas and dynamic TE/CTE
 //! embedding are ordinary non-generic Rust loops over density arrays, so there
 //! is no per-measure, per-arity or per-history monomorphisation: only the
 //! shared 32 const-K primitive instantiations are compiled.
@@ -73,7 +73,7 @@
 //!   it installs the density call in a cached 1-thread scoped pool, so the
 //!   existing parallel loops see `current_num_threads() == 1` and take their
 //!   sequential path without touching the global pool.
-//! - [`WorkerPolicy::Threads(n)`] (`n >= 1`) uses a cached scoped Rayon pool
+//! - [`WorkerPolicy::Threads`] (`n >= 1`) uses a cached scoped Rayon pool
 //!   of `n` threads. When the `parallel` feature is disabled it is accepted
 //!   and runs with the serial CPU path (or GPU if eligible), documented
 //!   defined behavior for feature-off builds.
