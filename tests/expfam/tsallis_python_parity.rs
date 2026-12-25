@@ -195,3 +195,100 @@ fn tsallis_cross_python_parity_2d(#[case] k: usize, #[case] q: f64) {
 
     assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-8);
 }
+
+#[rstest]
+#[case(2, 1.0)]
+#[case(6, 1.0)]
+#[case(6, 0.5)]
+#[case(6, 2.0)]
+fn tsallis_cross_python_parity_unequal_short_query(#[case] k: usize, #[case] q: f64) {
+    // len(P)=4 < k=6 <= len(Q)=8 is valid for cross-entropy.
+    let p_data = Array1::from(vec![0.0, 1.0, 2.0, 3.0]);
+    let q_data = Array1::from(vec![0.1, 1.1, 2.1, 3.1, 4.1, 5.1, 6.1, 7.1]);
+
+    let est_p = TsallisEntropy::<1>::new_1d(p_data.clone(), k, q, 0.0);
+    let est_q = TsallisEntropy::<1>::new_1d(q_data.clone(), k, q, 0.0);
+    let h_rust = est_p.cross_entropy(&est_q);
+
+    let kwargs = vec![
+        ("k".to_string(), format!("{k}")),
+        ("q".to_string(), format!("{q}")),
+    ];
+    let h_py = python::calculate_cross_entropy_float_nd(
+        p_data.as_slice().unwrap(),
+        q_data.as_slice().unwrap(),
+        1,
+        "tsallis",
+        &kwargs,
+    )
+    .expect("python cross tsallis failed");
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-10);
+}
+
+#[rstest]
+#[case(1, 2.0)]
+#[case(3, 1.0)]
+#[case(4, 0.5)]
+fn tsallis_cross_python_parity_unequal_long_query(#[case] k: usize, #[case] q: f64) {
+    let p_data = Array1::from(vec![0.2, 1.2, 2.2, 3.2, 4.2, 5.2, 6.2, 7.2]);
+    let q_data = Array1::from(vec![0.15, 1.15, 2.15, 3.15]);
+
+    let est_p = TsallisEntropy::<1>::new_1d(p_data.clone(), k, q, 0.0);
+    let est_q = TsallisEntropy::<1>::new_1d(q_data.clone(), k, q, 0.0);
+    let h_rust = est_p.cross_entropy(&est_q);
+
+    let kwargs = vec![
+        ("k".to_string(), format!("{k}")),
+        ("q".to_string(), format!("{q}")),
+    ];
+    let h_py = python::calculate_cross_entropy_float_nd(
+        p_data.as_slice().unwrap(),
+        q_data.as_slice().unwrap(),
+        1,
+        "tsallis",
+        &kwargs,
+    )
+    .expect("python cross tsallis failed");
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-10);
+}
+
+#[rstest]
+#[case(3, 1.0, 1.156657206581369)]
+#[case(2, 1.0, 0.6626628826325475)]
+#[case(2, 2.0, 0.95)]
+fn tsallis_duplicate_radii_python_parity(#[case] k: usize, #[case] q: f64, #[case] expected: f64) {
+    let dup = Array1::from(vec![1.0, 1.0, 1.0, 2.0, 2.0])
+        .into_shape_with_order((5, 1))
+        .unwrap();
+    let est = TsallisEntropy::<1>::new(dup.clone(), k, q, 0.0);
+    let h_rust = est.global_value();
+    let h_py = python_tsallis_entropy(&dup, k, q);
+    assert_abs_diff_eq!(h_rust, expected, epsilon = 1e-10);
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-10);
+}
+
+#[test]
+fn tsallis_constant_shannon_python_parity() {
+    let data = Array1::from(vec![1.0, 1.0, 1.0, 1.0, 1.0])
+        .into_shape_with_order((5, 1))
+        .unwrap();
+    let est = TsallisEntropy::<1>::new(data.clone(), 2, 1.0, 0.0);
+    let h_rust = est.global_value();
+    let h_py = python_tsallis_entropy(&data, 2, 1.0);
+    assert_abs_diff_eq!(h_rust, 0.0, epsilon = 1e-12);
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-10);
+}
+
+#[rstest]
+#[case(3.0, 0.0)]
+#[case(3.0 - 1e-13, 0.500000000000025)]
+fn tsallis_exact_branch_near_boundary_python_parity(#[case] q: f64, #[case] expected: f64) {
+    let data = Array1::from(vec![0.0, 1.0, 3.0, 6.0, 10.0, 15.0])
+        .into_shape_with_order((6, 1))
+        .unwrap();
+    let est = TsallisEntropy::<1>::new(data.clone(), 2, q, 0.0);
+    let h_rust = est.global_value();
+    let h_py = python_tsallis_entropy(&data, 2, q);
+    assert_abs_diff_eq!(h_rust, expected, epsilon = 1e-8);
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-8);
+}

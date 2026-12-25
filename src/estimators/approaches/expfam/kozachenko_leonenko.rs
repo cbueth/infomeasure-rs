@@ -117,13 +117,47 @@ impl<const K: usize> JointEntropy for KozachenkoLeonenkoEntropy<K> {
     }
 }
 
+fn kl_unit_ball_volume<const K: usize>(use_chebyshev: bool) -> f64 {
+    if use_chebyshev {
+        unit_ball_volume_chebyshev_with_radius(K, 0.5)
+    } else {
+        unit_ball_volume_with_radius(K, 2.0, 0.5)
+    }
+}
+
 impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
     fn cross_entropy(&self, other: &KozachenkoLeonenkoEntropy<K>) -> f64 {
-        use statrs::function::gamma::digamma;
-
         // H(P||Q) evaluated by taking points from self (P) and k-neighbors in other (Q)
+        let ln_base = self.base.ln();
+        let n_q = other.nd.n;
+        if n_q == 0 {
+            // Python's reference size M is zero: digamma(0) and division by M
+            // yield NaN even when P has no points.
+            return f64::NAN;
+        }
+
+        let v_m = kl_unit_ball_volume::<K>(self.use_chebyshev);
+        let mut psi_k = digamma(self.k as f64);
+        if self.ksg_type == KsgType::Type2 {
+            psi_k -= 1.0 / (self.k as f64);
+        }
+        let n_q_f = n_q as f64;
+
+        // Empty query cloud: the positive-distance sum is empty (Python sums
+        // over an empty slice and still divides by M).
+        if self.nd.n == 0 {
+            let hx = -psi_k + digamma(n_q_f) + v_m.ln();
+            return hx / ln_base;
+        }
+
+        // SciPy KDTree returns infinite distances when k exceeds the reference
+        // size; every query contributes log(inf), so the cross-entropy is inf.
+        if self.k > n_q {
+            return f64::INFINITY / ln_base;
+        }
+
         let allow_gpu = !self.force_cpu && !other.force_cpu;
-        let (v_m, rho_k, _n_p, dimension) = if self.use_chebyshev {
+        let (_v_m, rho_k, _n_p, dimension) = if self.use_chebyshev {
             super::utils::calculate_common_entropy_components_at_chebyshev_kl_dataset::<K>(
                 &other.nd,
                 self.k,
@@ -139,31 +173,17 @@ impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
             )
         };
 
-        let n_q = other.nd.n as f64;
-        let ln_base = self.base.ln();
-
-        let mut sum_ln_rho = 0.0;
-        let mut count = 0usize;
+        // Python sums `log(2 * distances)` only over positive distances and
+        // divides by the reference/tree size M (len Q), not by the number of
+        // positive distances. Zero distances still count in the denominator.
+        let mut sum_ln_2rho = 0.0;
         for &r in &rho_k {
             if r > 0.0 {
-                sum_ln_rho += r.ln();
-                count += 1;
+                sum_ln_2rho += (2.0 * r).ln();
             }
         }
 
-        if count == 0 {
-            return 0.0;
-        }
-
-        let mut psi_k = digamma(self.k as f64);
-        if self.ksg_type == KsgType::Type2 {
-            psi_k -= 1.0 / (self.k as f64);
-        }
-
-        let hx = -psi_k
-            + digamma(n_q)
-            + v_m.ln()
-            + (dimension as f64) * (sum_ln_rho / (count as f64) + 2.0f64.ln());
+        let hx = -psi_k + digamma(n_q_f) + v_m.ln() + (dimension as f64) * sum_ln_2rho / n_q_f;
 
         hx / ln_base
     }
@@ -173,11 +193,24 @@ impl<const K: usize> KozachenkoLeonenkoEntropy<K> {
     /// Construct from 2D data (rows = samples, cols = dimensions)
     ///
     /// Uses natural logarithm (base e) by default. Use `with_base()` to change the logarithm base.
+    ///
+    /// `k` must be positive and all input values must be finite, matching
+    /// Python's constructor and KDTree validation. For self-queries, `k > N-1`
+    /// yields infinite distances and values as in SciPy's KDTree. For
+    /// cross-entropy with a non-empty query P, finite results require
+    /// `k <= len(Q)`, and `k > len(P)` is permitted. When `k > len(Q)` with a
+    /// non-empty query P the result is `+inf`, matching Python's KDTree parity
+    /// behavior. An empty query P yields the finite base constant even when
+    /// `k > len(Q)`.
     pub fn new(data: Array2<f64>, k: usize, noise_level: f64) -> Self {
         assert!(data.ncols() == K, "data.ncols() must equal K");
+        assert!(k >= 1, "k must be >= 1");
+        assert!(
+            data.iter().all(|v| v.is_finite()),
+            "data must be finite, check for nan or inf values"
+        );
         let data = super::utils::add_noise(data, noise_level);
         let nd = NdDataset::<K>::from_array2(data);
-        assert!(nd.n == 0 || k < nd.n, "k must be <= N-1 for self-queries");
         Self {
             nd,
             k,
@@ -238,19 +271,25 @@ impl<const K: usize> KozachenkoLeonenkoEntropy<K> {
 
 impl<const K: usize> GlobalValue for KozachenkoLeonenkoEntropy<K> {
     fn global_value(&self) -> f64 {
-        if self.nd.n <= 1 {
-            return 0.0;
-        }
         let n_samples = self.nd.n;
+        if n_samples == 0 {
+            // Python computes np_mean of an empty local array -> NaN.
+            return f64::NAN;
+        }
         let n_f = n_samples as f64;
         let ln_base = self.base.ln();
-        let log_b = |x: f64| -> f64 { x.ln() / ln_base };
+        if self.k >= n_samples {
+            // KDTree returns inf for missing neighbors; all local values are
+            // inf (scaled by the logarithm base) and so is their mean.
+            return f64::INFINITY / ln_base;
+        }
 
-        let c_d = if self.use_chebyshev {
-            unit_ball_volume_chebyshev_with_radius(K, 0.5)
-        } else {
-            unit_ball_volume_with_radius(K, 2.0, 0.5)
-        };
+        let c_d = kl_unit_ball_volume::<K>(self.use_chebyshev);
+        let mut psi_k = digamma(self.k as f64);
+        if self.ksg_type == KsgType::Type2 {
+            psi_k -= 1.0 / (self.k as f64);
+        }
+        let a_const = -psi_k + digamma(n_f) + c_d.ln();
 
         let radii = super::utils::knn_radii_at_dataset::<K>(
             &self.nd,
@@ -259,52 +298,36 @@ impl<const K: usize> GlobalValue for KozachenkoLeonenkoEntropy<K> {
             self.use_chebyshev,
             !self.force_cpu,
         );
-        let mut sum_ln_eps = 0.0f64;
-        let mut cnt = 0usize;
+        // Python maps zero-distance (NaN-transformed) local terms to 0.0 and
+        // averages over the full N, including those zero contributions.
+        let mut sum_local = 0.0f64;
         for r in radii {
             if r > 0.0 {
-                sum_ln_eps += (2.0 * r).ln();
-                cnt += 1;
+                sum_local += (a_const + (K as f64) * (2.0 * r).ln()) / ln_base;
             }
         }
-        if cnt == 0 {
-            return 0.0;
-        }
-
-        let mut psi_k = digamma(self.k as f64);
-        if self.ksg_type == KsgType::Type2 {
-            psi_k -= 1.0 / (self.k as f64);
-        }
-
-        let term_digamma = (statrs::function::gamma::digamma(n_f) - psi_k) / ln_base;
-        let term_volume = log_b(c_d);
-        let term_radii = (K as f64) * (sum_ln_eps / (cnt as f64)) / ln_base;
-        term_digamma + term_volume + term_radii
+        sum_local / n_f
     }
 }
 
 impl<const K: usize> LocalValues for KozachenkoLeonenkoEntropy<K> {
     fn local_values(&self) -> Array1<f64> {
-        if self.nd.n <= 1 {
-            return Array1::zeros(self.nd.n);
-        }
         let n_samples = self.nd.n;
-        let n_f = n_samples as f64;
+        if n_samples == 0 {
+            return Array1::zeros(0);
+        }
         let ln_base = self.base.ln();
-        let log_b = |x: f64| -> f64 { x.ln() / ln_base };
+        if self.k >= n_samples {
+            return Array1::from_elem(n_samples, f64::INFINITY / ln_base);
+        }
 
-        let c_d = if self.use_chebyshev {
-            unit_ball_volume_chebyshev_with_radius(K, 0.5)
-        } else {
-            unit_ball_volume_with_radius(K, 2.0, 0.5)
-        };
-
+        let n_f = n_samples as f64;
+        let c_d = kl_unit_ball_volume::<K>(self.use_chebyshev);
         let mut psi_k = digamma(self.k as f64);
         if self.ksg_type == KsgType::Type2 {
             psi_k -= 1.0 / (self.k as f64);
         }
-
-        let a_const = (statrs::function::gamma::digamma(n_f) - psi_k) / ln_base + log_b(c_d);
+        let a_const = -psi_k + digamma(n_f) + c_d.ln();
 
         let radii = super::utils::knn_radii_at_dataset::<K>(
             &self.nd,
@@ -316,9 +339,7 @@ impl<const K: usize> LocalValues for KozachenkoLeonenkoEntropy<K> {
         let mut out = Array1::<f64>::zeros(n_samples);
         for (i, r) in radii.into_iter().enumerate() {
             if r > 0.0 {
-                out[i] = a_const + (K as f64) * log_b(2.0 * r);
-            } else {
-                out[i] = a_const;
+                out[i] = (a_const + (K as f64) * (2.0 * r).ln()) / ln_base;
             }
         }
         out

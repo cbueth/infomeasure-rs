@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use approx::assert_abs_diff_eq;
-use infomeasure::estimators::{GlobalValue, KozachenkoLeonenkoEntropy, KsgType};
+use infomeasure::estimators::{GlobalValue, KozachenkoLeonenkoEntropy, KsgType, LocalValues};
 use ndarray::{Array2, array};
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -85,12 +85,6 @@ fn kl_python_parity_1d(
     #[values(false, true)] use_cheb: bool,
     #[values(1, 2, 3, 4)] k: usize,
 ) {
-    // Skip edge case: k=1 with Ties and Type2 has numerical differences
-    // due to self-exclusion handling with duplicate points
-    if matches!(scenario, DataScenario::Ties) && ksg_type == KsgType::Type2 && k == 1 {
-        return;
-    }
-
     let type_id = if ksg_type == KsgType::Type1 { "1" } else { "2" };
     let p_val = if use_cheb { "np.inf" } else { "2" };
 
@@ -115,11 +109,7 @@ fn kl_python_parity_1d(
     let h_py =
         python::calculate_entropy_float_nd(&flat, 1, "kl", &kwargs).expect("python KL failed");
 
-    let tolerance = match scenario {
-        DataScenario::Ties => 2.5, // Ties have large discrepancy due to kiddo vs scipy
-        _ => 1e-8,
-    };
-    assert_abs_diff_eq!(h_rust, h_py, epsilon = tolerance);
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-8);
 }
 
 // 2D - use rstest parameterized testing
@@ -155,17 +145,7 @@ fn kl_python_parity_2d(
     let h_py =
         python::calculate_entropy_float_nd(&flat, 2, "kl", &kwargs).expect("python KL failed");
 
-    let tolerance = match scenario {
-        DataScenario::Ties => 2.5,
-        _ => {
-            if use_cheb {
-                2.5
-            } else {
-                1e-8
-            }
-        }
-    };
-    assert_abs_diff_eq!(h_rust, h_py, epsilon = tolerance);
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-8);
 }
 
 // 3D - use rstest parameterized testing
@@ -201,15 +181,102 @@ fn kl_python_parity_3d(
     let h_py =
         python::calculate_entropy_float_nd(&flat, 3, "kl", &kwargs).expect("python KL failed");
 
-    let tolerance = match scenario {
-        DataScenario::Ties => 2.5,
-        _ => {
-            if use_cheb {
-                2.5
-            } else {
-                1e-8
-            }
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-8);
+}
+
+#[test]
+fn kl_duplicates_and_constant_global_local_python_parity() {
+    let cases: [(Array2<f64>, usize, KsgType, &str, &str); 5] = [
+        (
+            array![[1.0], [1.0], [1.0], [2.0], [2.0]],
+            2,
+            KsgType::Type1,
+            "2",
+            "duplicate k2 Type1 p2",
+        ),
+        (
+            array![[1.0], [1.0], [1.0], [2.0], [2.0]],
+            3,
+            KsgType::Type1,
+            "2",
+            "duplicate k3 Type1 p2",
+        ),
+        (
+            array![[1.0], [1.0], [1.0], [2.0], [2.0]],
+            2,
+            KsgType::Type2,
+            "np.inf",
+            "duplicate k2 Type2 p=inf",
+        ),
+        (
+            array![[1.0], [1.0], [1.0], [1.0], [1.0]],
+            2,
+            KsgType::Type1,
+            "2",
+            "constant k2 Type1 p2",
+        ),
+        (
+            array![[0.0], [1.0], [1.0], [2.0], [2.0], [3.0]],
+            1,
+            KsgType::Type2,
+            "2",
+            "ties k1 Type2 p2",
+        ),
+    ];
+
+    for (data, k, ksg_type, p_val, label) in cases {
+        let type_id = if ksg_type == KsgType::Type1 { "1" } else { "2" };
+        let use_cheb = p_val == "np.inf";
+        let est = KozachenkoLeonenkoEntropy::<1>::new(data.clone(), k, 0.0)
+            .with_type(ksg_type)
+            .with_chebyshev(use_cheb);
+        let h_rust = est.global_value();
+        let local_rust = est.local_values();
+
+        let flat = flat_from_array2(&data);
+        let kwargs = vec![
+            ("k".to_string(), k.to_string()),
+            ("ksg_id".to_string(), type_id.to_string()),
+            ("minkowski_p".to_string(), p_val.to_string()),
+            ("noise_level".to_string(), "0".to_string()),
+        ];
+        let h_py = python::calculate_entropy_float_nd(&flat, 1, "kl", &kwargs)
+            .unwrap_or_else(|e| panic!("python KL global failed for {label}: {e}"));
+        let local_py = python::calculate_local_entropy_float_nd(&flat, 1, "kl", &kwargs)
+            .unwrap_or_else(|e| panic!("python KL local failed for {label}: {e}"));
+        assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-8);
+        assert_eq!(local_rust.len(), local_py.len(), "{label}");
+        for (i, (&r, &p)) in local_rust.iter().zip(local_py.iter()).enumerate() {
+            assert_abs_diff_eq!(r, p, epsilon = 1e-8);
+            assert!(
+                (r - p).abs() <= 1e-8,
+                "{label}: local[{i}] rust={r} python={p}"
+            );
         }
-    };
-    assert_abs_diff_eq!(h_rust, h_py, epsilon = tolerance);
+    }
+}
+
+#[test]
+fn kl_2d_duplicates_chebyshev_global_local_python_parity() {
+    let data: Array2<f64> = array![[0.0, 0.0], [1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [2.0, 2.0]];
+    let est = KozachenkoLeonenkoEntropy::<2>::new(data.clone(), 2, 0.0).with_chebyshev(true);
+    let h_rust = est.global_value();
+    let local_rust = est.local_values();
+
+    let flat = flat_from_array2(&data);
+    let kwargs = vec![
+        ("k".to_string(), "2".to_string()),
+        ("ksg_id".to_string(), "1".to_string()),
+        ("minkowski_p".to_string(), "np.inf".to_string()),
+        ("noise_level".to_string(), "0".to_string()),
+    ];
+    let h_py =
+        python::calculate_entropy_float_nd(&flat, 2, "kl", &kwargs).expect("python KL global");
+    let local_py =
+        python::calculate_local_entropy_float_nd(&flat, 2, "kl", &kwargs).expect("python KL local");
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-8);
+    assert_eq!(local_rust.len(), local_py.len());
+    for (&r, &p) in local_rust.iter().zip(local_py.iter()) {
+        assert_abs_diff_eq!(r, p, epsilon = 1e-8);
+    }
 }

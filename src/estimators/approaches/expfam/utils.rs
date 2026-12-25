@@ -123,13 +123,21 @@ pub(crate) fn knn_radii_at_with_metric<const K: usize>(
     assert!(k >= 1, "k must be >= 1");
     assert!(data.ncols() == K, "data.ncols() must equal K");
     let n = data.nrows();
-    if n == 0 {
-        return Vec::new();
-    }
     if at.is_none() {
+        if n == 0 {
+            return Vec::new();
+        }
         assert!(
             k < n,
             "k must be <= N-1 when querying within the same dataset"
+        );
+    } else {
+        // Cross queries do not exclude self and may have more query points
+        // than reference points, but the k-th neighbor must exist in the
+        // reference tree (mirrors Python's `if k > N: raise ValueError`).
+        assert!(
+            k <= n,
+            "k must be <= N when querying an external/reference dataset"
         );
     }
 
@@ -171,13 +179,19 @@ pub(crate) fn knn_radii_at_dataset<const K: usize>(
     allow_gpu: bool,
 ) -> Vec<f64> {
     assert!(k >= 1, "k must be >= 1");
-    if data.n == 0 {
-        return Vec::new();
-    }
     if at.is_none() {
+        if data.n == 0 {
+            return Vec::new();
+        }
         assert!(
             k < data.n,
             "k must be <= N-1 when querying within the same dataset"
+        );
+    } else {
+        // The k-th neighbor must exist in the reference tree `data`.
+        assert!(
+            k <= data.n,
+            "k must be <= N when querying an external/reference dataset"
         );
     }
 
@@ -314,7 +328,10 @@ pub(crate) fn calculate_common_entropy_components_at<const K: usize>(
 ) -> (f64, Vec<f64>, usize, usize) {
     let v_m = unit_ball_volume_with_radius(K, 2.0, 1.0);
     let rho_k = knn_radii_at::<K>(data, k, at, allow_gpu);
-    let n = rho_k.len(); // N if at is None, M if at is Some(target)
+    // Number of reference/tree points (Python's N from `data.shape[0]`);
+    // for cross queries this may differ from the number of query points in
+    // `rho_k` (Python's M).
+    let n = data.nrows();
     (v_m, rho_k, n, K)
 }
 
@@ -329,7 +346,7 @@ pub(crate) fn calculate_common_entropy_components_at_chebyshev<const K: usize>(
 ) -> (f64, Vec<f64>, usize, usize) {
     let v_m = unit_ball_volume_chebyshev_with_radius(K, 1.0);
     let rho_k = knn_radii_at_chebyshev::<K>(data, k, at, allow_gpu);
-    let n = rho_k.len();
+    let n = data.nrows();
     (v_m, rho_k, n, K)
 }
 
@@ -343,7 +360,9 @@ pub(crate) fn calculate_common_entropy_components_at_dataset<const K: usize>(
 ) -> (f64, Vec<f64>, usize, usize) {
     let v_m = unit_ball_volume_with_radius(K, 2.0, 1.0);
     let rho_k = knn_radii_at_dataset::<K>(data, k, at, false, allow_gpu);
-    let n = rho_k.len(); // N if at is None, M if at is Some(target)
+    // Number of reference/tree points (Python's N = `data.shape[0]`);
+    // for cross queries this differs from the query count `rho_k.len()`.
+    let n = data.n;
     (v_m, rho_k, n, K)
 }
 
@@ -357,7 +376,7 @@ pub(crate) fn calculate_common_entropy_components_at_kl_dataset<const K: usize>(
 ) -> (f64, Vec<f64>, usize, usize) {
     let v_m = unit_ball_volume_with_radius(K, 2.0, 0.5);
     let rho_k = knn_radii_at_dataset::<K>(data, k, at, false, allow_gpu);
-    let n = rho_k.len();
+    let n = data.n;
     (v_m, rho_k, n, K)
 }
 
@@ -371,7 +390,7 @@ pub(crate) fn calculate_common_entropy_components_at_chebyshev_kl_dataset<const 
 ) -> (f64, Vec<f64>, usize, usize) {
     let v_m = unit_ball_volume_chebyshev_with_radius(K, 0.5);
     let rho_k = knn_radii_at_dataset::<K>(data, k, at, true, allow_gpu);
-    let n = rho_k.len();
+    let n = data.n;
     (v_m, rho_k, n, K)
 }
 
