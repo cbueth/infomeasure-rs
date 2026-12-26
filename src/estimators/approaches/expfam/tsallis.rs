@@ -110,7 +110,7 @@ impl<const K: usize> CrossEntropy for TsallisEntropy<K> {
     fn cross_entropy(&self, other: &TsallisEntropy<K>) -> f64 {
         use statrs::function::gamma::digamma;
         // H_q(P||Q) evaluated by taking points from self (P) and k-neighbors in other (Q)
-        let (v_m, rho_k, m_samples, dimension) =
+        let (v_m, rho_k, n_ref, dimension) =
             super::utils::calculate_common_entropy_components_at_dataset::<K>(
                 &other.nd,
                 self.k,
@@ -120,18 +120,19 @@ impl<const K: usize> CrossEntropy for TsallisEntropy<K> {
 
         let ln_base = self.base.ln();
         let log_b = |x: f64| -> f64 { x.ln() / ln_base };
-        let n_eff = m_samples as f64; // actually M samples in Q
+        // Python's `calculate_common_entropy_components` returns N from the
+        // reference/tree data `data.shape[0]` (Q), while normalising by the
+        // number of query points `len(rho_k)` (P).
+        let n_ref = n_ref as f64;
+        let n_query = rho_k.len() as f64;
 
         let q = self.q;
-        if (q - 1.0).abs() < 1e-12 {
+        if q == 1.0 {
             // Shannon cross-entropy limit
-            let c = n_eff * (-digamma(self.k as f64)).exp() * v_m;
+            let c = n_ref * (-digamma(self.k as f64)).exp() * v_m;
             let mut acc = 0.0f64;
             let mut cnt = 0usize;
             for &r in &rho_k {
-                if r <= 0.0 {
-                    continue;
-                }
                 let zeta = c * r.powi(dimension as i32);
                 if zeta > 0.0 {
                     acc += log_b(zeta);
@@ -141,24 +142,24 @@ impl<const K: usize> CrossEntropy for TsallisEntropy<K> {
             if cnt == 0 {
                 return 0.0;
             }
-            return acc / (rho_k.len() as f64);
+            return acc / n_query;
         }
 
         // General Tsallis cross-entropy
-        if (q - (self.k as f64 + 1.0)).abs() < 1e-12 {
+        if q == self.k as f64 + 1.0 {
             return 0.0;
         }
         use statrs::function::gamma::gamma;
         let c_k = (gamma(self.k as f64) / gamma(self.k as f64 + 1.0 - q)).powf(1.0 / (1.0 - q));
-        let prefactor = (n_eff * c_k * v_m).powf(1.0 - q);
+        let prefactor = (n_ref * c_k * v_m).powf(1.0 - q);
         let mut sum_term = 0.0f64;
         for &r in &rho_k {
             if r > 0.0 {
                 sum_term += r.powi(dimension as i32).powf(1.0 - q);
             }
         }
-        let i_q = prefactor * sum_term / (rho_k.len() as f64);
-        if i_q <= 0.0 {
+        let i_q = prefactor * sum_term / n_query;
+        if i_q == 0.0 {
             return 0.0;
         }
         (i_q - 1.0) / (1.0 - q)
@@ -169,11 +170,15 @@ impl<const K: usize> TsallisEntropy<K> {
     /// Construct from 2D data
     ///
     /// Uses natural logarithm (base e) by default. Use `with_base()` to change the logarithm base.
+    ///
+    /// `k` must be positive. The self-query bound `k <= N-1` is enforced when
+    /// [`global_value`](GlobalValue::global_value) runs; cross-entropy only
+    /// requires `k <= len(Q)`, so a query estimator (P) may use `k > len(P)`.
     pub fn new(data: Array2<f64>, k: usize, q: f64, noise_level: f64) -> Self {
         assert!(data.ncols() == K, "data.ncols() must equal K");
+        assert!(k >= 1, "k must be >= 1");
         let data = super::utils::add_noise(data, noise_level);
         let nd = NdDataset::<K>::from_array2(data);
-        assert!(nd.n == 0 || k < nd.n, "k must be <= N-1 for self-queries");
         Self {
             nd,
             k,
@@ -192,14 +197,31 @@ impl<const K: usize> TsallisEntropy<K> {
 
     /// Build a vector of TsallisEntropy estimators, one per row of a 2D array.
     ///
+    /// Each row is interpreted as one flattened, row-major dataset of
+    /// `K`-dimensional samples, so its length must be a multiple of `K` and it
+    /// must contain more than `k` samples for self-queries.
+    ///
     /// Uses natural logarithm (base e) by default. Use `with_base()` to change the logarithm base.
     pub fn from_rows(data: Array2<f64>, k: usize, q: f64, noise_level: f64) -> Vec<Self> {
         let n_rows = data.nrows();
+        if n_rows == 0 {
+            return Vec::new();
+        }
+        let n_cols = data.ncols();
+        assert!(
+            K > 0 && n_cols.is_multiple_of(K),
+            "row length must be a multiple of dimension K"
+        );
+        let n_samples = n_cols / K;
+        assert!(
+            n_samples > k,
+            "each row must contain more than k samples for self-queries"
+        );
         let mut out = Vec::with_capacity(n_rows);
         for row in data.axis_iter(ndarray::Axis(0)) {
             let row_a2 = row
                 .to_owned()
-                .into_shape_with_order((1, K))
+                .into_shape_with_order((n_samples, K))
                 .expect("reshape row");
             out.push(Self::new(row_a2, k, q, noise_level));
         }
@@ -252,10 +274,11 @@ impl<const K: usize> GlobalValue for TsallisEntropy<K> {
         let q = self.q;
         let ln_base = self.base.ln();
 
-        // Shannon limit for q -> 1
-        if (q - 1.0).abs() < 1e-12 {
-            let ln_c = (n_eff * (-digamma(self.k as f64)).exp() * v_m).ln();
-            let mut sum_ln_r = 0.0_f64;
+        // Shannon limit for q -> 1, matching Python's `exponential_family_i1`:
+        // sum the log terms of positive zeta and divide by the full N.
+        if q == 1.0 {
+            let c = n_eff * (-digamma(self.k as f64)).exp() * v_m;
+            let mut acc = 0.0_f64;
             let mut cnt = 0usize;
             // Compute kNN radii (CPU or the opt-in dense GPU tier)
             // (exclude self by requesting k+1 and skipping self)
@@ -267,8 +290,9 @@ impl<const K: usize> GlobalValue for TsallisEntropy<K> {
                 !self.force_cpu,
             );
             for r in radii {
-                if r > 0.0 {
-                    sum_ln_r += r.ln();
+                let zeta = c * r.powi(K as i32);
+                if zeta > 0.0 {
+                    acc += zeta.ln();
                     cnt += 1;
                 }
             }
@@ -276,11 +300,11 @@ impl<const K: usize> GlobalValue for TsallisEntropy<K> {
                 return 0.0;
             }
             let n = self.nd.n as f64;
-            return (K as f64 * sum_ln_r + n * ln_c) / (ln_base * n);
+            return acc / (ln_base * n);
         }
 
         // For q == k+1, follow Renyi handling and return 0.0 to avoid pathological C_k
-        if (q - (self.k as f64 + 1.0)).abs() < 1e-12 {
+        if q == self.k as f64 + 1.0 {
             return 0.0;
         }
 
@@ -297,7 +321,7 @@ impl<const K: usize> GlobalValue for TsallisEntropy<K> {
             }
         }
         let i_q = prefactor * sum_term / (self.nd.n as f64);
-        if i_q <= 0.0 {
+        if i_q == 0.0 {
             return 0.0;
         }
         (i_q - 1.0) / (1.0 - q)

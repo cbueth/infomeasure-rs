@@ -115,10 +115,16 @@
 //!
 //! <dl class="ref-list">
 //! <dt><span class="ref-key" id="leonenko2006">leonenko2006</span></dt>
-//! <dd><span class="ref-authors">Leonenko, Nikolai, Luc Pronzato, and Vippal Savani.</span> "Estimation of Entropies and Divergences via Nearest Neighbors." In <span class="ref-title">ProbaStat 2006</span>, volume 39, 265–273. Smolenice, Slovakia, June 2006.</dd>
+//! <dd><span class="ref-authors">Leonenko, Nikolai, Luc Pronzato, and Vippal Savani.</span> "Estimation of Entropies and Divergences via Nearest Neighbors." <span class="ref-title">Tatra Mountains Mathematical Publications</span> 39 (2006): 265-273.</dd>
 //!
 //! <dt><span class="ref-key" id="leonenko2008">leonenko2008</span></dt>
 //! <dd><span class="ref-authors">Leonenko, Nikolai, Luc Pronzato, and Vippal Savani.</span> "A class of Rényi information estimators for multidimensional densities." <span class="ref-title">The Annals of Statistics</span> 36, no. 5 (2008): 2153–2182. <a href="https://doi.org/10.1214/07-AOS539" target="_blank" rel="noopener">doi:10.1214/07-AOS539</a></dd>
+//!
+//! <dt><span class="ref-key" id="alvarez_chaves2024">alvarez_chaves2024</span></dt>
+//! <dd><span class="ref-authors">Álvarez Chaves, Manuel, Hoshin V. Gupta, Uwe Ehret, and Anneli Guthke.</span> "On the Accurate Estimation of Information-Theoretic Quantities from Multi-Dimensional Sample Data." <span class="ref-title">Entropy</span> 26, no. 5 (2024): 387. <a href="https://doi.org/10.3390/e26050387" target="_blank" rel="noopener">doi:10.3390/e26050387</a></dd>
+//!
+//! <dt><span class="ref-key" id="cadirci2026">cadirci2026</span></dt>
+//! <dd><span class="ref-authors">Çadırcı, Mehmet Sıddık, and Martin Singull.</span> "A New Estimator of Kullback-Leibler Divergence via Shannon Entropy." <span class="ref-title">Entropy</span> 28, no. 7 (2026): 720. <a href="https://doi.org/10.3390/e28070720" target="_blank" rel="noopener">doi:10.3390/e28070720</a></dd>
 //! </dl>
 //!
 //! ## Mutual Information
