@@ -8,6 +8,7 @@
 
 ### 📈 Enhancement
 
+- feat(kernel): add runtime-dimensional kernel measure API [[#133](https://codeberg.org/cbueth/infomeasure-rs/pulls/133)]
 - fix(expfam): align Renyi/Tsallis/KL parity with Python [[#134](https://codeberg.org/cbueth/infomeasure-rs/pulls/134)]
 - feat(discrete): add borrowed and counts constructors [[#131](https://codeberg.org/cbueth/infomeasure-rs/pulls/131)]
 
