@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-24
+## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-26
 
 ### ❤️ Thanks to all contributors! ❤️
 
@@ -8,6 +8,7 @@
 
 ### 📈 Enhancement
 
+- fix(expfam): align Renyi/Tsallis/KL parity with Python [[#134](https://codeberg.org/cbueth/infomeasure-rs/pulls/134)]
 - feat(discrete): add borrowed and counts constructors [[#131](https://codeberg.org/cbueth/infomeasure-rs/pulls/131)]
 
 ### 📚 Documentation
