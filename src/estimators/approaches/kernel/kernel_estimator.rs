@@ -2152,6 +2152,7 @@ impl<const K: usize> KernelEntropy<K> {
     /// Internal constructor used by the runtime-dimensional API. It builds the
     /// const-K density engine directly from already validated, finite points
     /// without materialising an intermediate `Array2` matrix.
+    #[cfg(feature = "kernel-runtime")]
     pub(crate) fn try_from_points_with_runtime_config(
         points: Vec<[f64; K]>,
         kernel_type: &str,
@@ -2377,35 +2378,41 @@ impl<const K: usize> KernelEntropy<K> {
         kernel_type: &str,
         bandwidth: f64,
     ) -> (Self, Result<(), KernelError>) {
-        Self::build_from_points_with_threshold(
-            points,
-            kernel_type,
-            bandwidth,
-            DEFAULT_GAUSSIAN_EIGEN_THRESHOLD,
-        )
+        Self::build_from_points_with(points, kernel_type, bandwidth, Self::build_gaussian_parts)
     }
 
+    #[cfg(feature = "kernel-runtime")]
     fn build_from_points_with_threshold(
         points: Vec<[f64; K]>,
         kernel_type: &str,
         bandwidth: f64,
         eigen_threshold: f64,
     ) -> (Self, Result<(), KernelError>) {
+        Self::build_from_points_with(
+            points,
+            kernel_type,
+            bandwidth,
+            |points, means, bandwidth| {
+                Self::build_gaussian_parts_with_threshold(points, means, bandwidth, eigen_threshold)
+            },
+        )
+    }
+
+    fn build_from_points_with<G>(
+        points: Vec<[f64; K]>,
+        kernel_type: &str,
+        bandwidth: f64,
+        build_gaussian: G,
+    ) -> (Self, Result<(), KernelError>)
+    where
+        G: FnOnce(&[[f64; K]], &[f64; K], f64) -> Result<GaussianParts<K>, KernelError>,
+    {
         let n_samples = points.len();
         let (means, std_devs) = Self::compute_means_and_std_devs(&points);
         let raw_kernel_lower = kernel_type.to_lowercase();
         let tree_result = KdTreeKernel::<K>::new_from_slice(&points);
-        let config_result = validate_bandwidth(bandwidth)
-            .and_then(|()| normalize_kernel_type(kernel_type))
-            .and_then(|kernel| {
-                if eigen_threshold.is_finite() && eigen_threshold >= 0.0 {
-                    Ok(kernel)
-                } else {
-                    Err(KernelError::InvalidEigenThreshold {
-                        threshold: eigen_threshold,
-                    })
-                }
-            });
+        let config_result =
+            validate_bandwidth(bandwidth).and_then(|()| normalize_kernel_type(kernel_type));
         let normalized_kernel = match config_result {
             Ok(kernel) => kernel,
             Err(error) => {
@@ -2456,7 +2463,7 @@ impl<const K: usize> KernelEntropy<K> {
         };
 
         if normalized_kernel == "gaussian" {
-            match Self::build_gaussian_parts(&points, &means, bandwidth, eigen_threshold) {
+            match build_gaussian(&points, &means, bandwidth) {
                 Ok(parts) => {
                     let estimator = Self {
                         points,
@@ -2522,7 +2529,29 @@ impl<const K: usize> KernelEntropy<K> {
         points: &[[f64; K]],
         means: &[f64; K],
         bandwidth: f64,
+    ) -> Result<GaussianParts<K>, KernelError> {
+        Self::build_gaussian_parts_with_filter(points, means, bandwidth, |value| {
+            value > DEFAULT_GAUSSIAN_EIGEN_THRESHOLD
+        })
+    }
+
+    #[cfg(feature = "kernel-runtime")]
+    fn build_gaussian_parts_with_threshold(
+        points: &[[f64; K]],
+        means: &[f64; K],
+        bandwidth: f64,
         eigen_threshold: f64,
+    ) -> Result<GaussianParts<K>, KernelError> {
+        Self::build_gaussian_parts_with_filter(points, means, bandwidth, |value| {
+            value > eigen_threshold
+        })
+    }
+
+    fn build_gaussian_parts_with_filter(
+        points: &[[f64; K]],
+        means: &[f64; K],
+        bandwidth: f64,
+        retain_eigenvalue: impl Fn(f64) -> bool,
     ) -> Result<GaussianParts<K>, KernelError> {
         let n_samples = points.len();
         if n_samples < 2 {
@@ -2556,7 +2585,7 @@ impl<const K: usize> KernelEntropy<K> {
             order.sort_by(|&a, &b| eigenvalues[b].total_cmp(&eigenvalues[a]));
             let retained: Vec<usize> = order
                 .into_iter()
-                .filter(|&idx| eigenvalues[idx] > eigen_threshold)
+                .filter(|&idx| retain_eigenvalue(eigenvalues[idx]))
                 .collect();
             if retained.is_empty() {
                 return Err(KernelError::EffectiveRankZero);
@@ -2580,8 +2609,8 @@ impl<const K: usize> KernelEntropy<K> {
             let variance = cov[[0, 0]];
             // Univariate Gaussian policy mirrors the multivariate rule (and the
             // Python reference's absolute eigen-threshold policy): a variance at
-            // or below `eigen_threshold` is rank zero, not only exact zero/negative.
-            if !variance.is_finite() || variance <= eigen_threshold {
+            // or below the rank threshold is rank zero, not only exact zero/negative.
+            if !variance.is_finite() || !retain_eigenvalue(variance) {
                 return Err(KernelError::EffectiveRankZero);
             }
             let max_scaled = variance * bandwidth * bandwidth;
@@ -3274,6 +3303,7 @@ impl<const K: usize> KernelEntropy<K> {
     /// of silently converting a failed CPU evaluation into a NaN array. If a GPU
     /// path falls back internally to a NaN result, the fallible CPU path is
     /// re-run to surface the underlying [`KernelError`].
+    #[cfg(feature = "kernel-runtime")]
     pub(crate) fn try_kde_probability_density(&self) -> Result<Array1<f64>, KernelError> {
         self.check_validation()?;
         #[cfg(feature = "gpu")]

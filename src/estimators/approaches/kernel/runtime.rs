@@ -4,6 +4,9 @@
 
 //! # Runtime-dimensional dedicated kernel API
 //!
+//! Enabled by the off-by-default `kernel-runtime` Cargo feature so core
+//! consumers do not compile the 32 const-K runtime dispatch monomorphizations.
+//!
 //! This module is the additive, runtime-dimensional entry point for kernel
 //! measures (entropy, joint entropy, cross-entropy, MI, CMI, TE, CTE). It keeps
 //! the const-generic [`KernelEntropy<K>`] engine as the hot density/tree/

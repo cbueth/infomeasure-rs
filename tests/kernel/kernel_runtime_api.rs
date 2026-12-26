@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#![cfg(feature = "kernel-runtime")]
+
 //! Tests for the runtime-dimensional dedicated kernel API (WP1).
 //!
 //! Parity targets the const-K [`KernelEntropy`] engine (and the existing const

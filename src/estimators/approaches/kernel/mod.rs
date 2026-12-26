@@ -59,7 +59,10 @@
 mod kernel_estimator; // core kernel entropy implementation
 pub use kernel_estimator::*; // re-export KernelEntropy, KernelData, etc.
 
-pub mod runtime; // runtime-dimensional dedicated kernel measure API
+/// Runtime-dimensional dedicated kernel measure API.
+#[cfg(feature = "kernel-runtime")]
+pub mod runtime;
+#[cfg(feature = "kernel-runtime")]
 pub use runtime::{
     EmbeddingSpec, KernelConfig, KernelKind, MAX_DIMENSION, MeasureResult, OutputRequest,
     WorkerPolicy, conditional_mutual_information, conditional_transfer_entropy, cross_entropy,
