@@ -42,6 +42,10 @@
 //!
 //! - [Kozachenko & Leonenko, 1987](crate::guide::references#kozachenko1987)
 //! - [Kraskov et al., 2004](crate::guide::references#ksg2004)
+//! - [Leonenko et al., 2006](crate::guide::references#leonenko2006)
+//! - [Leonenko et al., 2008](crate::guide::references#leonenko2008)
+//! - [Álvarez Chaves et al., 2024](crate::guide::references#alvarez_chaves2024)
+//! - [Çadırcı & Singull, 2026](crate::guide::references#cadirci2026)
 
 use crate::estimators::doc_macros::doc_snippets;
 use ndarray::{Array1, Array2};
@@ -126,13 +130,37 @@ fn kl_unit_ball_volume<const K: usize>(use_chebyshev: bool) -> f64 {
 }
 
 impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
+    /// Compute the Kozachenko-Leonenko cross-entropy $H_{\mathrm{KL}}(P \parallel Q)$
+    /// using query points from `self` (P, size $N$) and reference points from
+    /// `other` (Q, size $M$).
+    ///
+    /// $$H_{\mathrm{KL}}(P \parallel Q) = -\psi(k) + \psi(M) + \log(c_m) + \frac{m}{N} \sum_{\substack{i=1 \\ \rho_i > 0}}^{N} \log(2 \rho_i)$$
+    ///
+    /// Here $\rho_i$ is the distance from the $i$-th query point in P to its
+    /// $k$-th nearest neighbour in the reference cloud Q. The distance sum is
+    /// averaged over the $N$ query points (1/N convention), while the
+    /// finite-sample digamma bias correction uses the reference size $M$.
+    /// Zero distances are omitted from the sum but still count in the
+    /// denominator $N$. This follows the nearest-neighbor cross-entropy
+    /// formulation of [Leonenko et al., 2006](crate::guide::references#leonenko2006)
+    /// and [Leonenko et al., 2008](crate::guide::references#leonenko2008)
+    /// (1/N query average, reference size M, original log M convention), with
+    /// the digamma(M) finite-sample convention discussed by
+    /// [Çadırcı & Singull, 2026](crate::guide::references#cadirci2026) and
+    /// practical kNN KL estimation guidance from
+    /// [Álvarez Chaves et al., 2024](crate::guide::references#alvarez_chaves2024).
+    ///
+    /// If either cloud is empty (N = 0 or M = 0), the result is NaN. For a
+    /// non-empty query cloud with k > M, the k-th neighbour does not exist in Q
+    /// and the result is +inf (matching SciPy's KDTree infinite distances).
+    /// Results are divided by $\ln(\text{base})$.
     fn cross_entropy(&self, other: &KozachenkoLeonenkoEntropy<K>) -> f64 {
-        // H(P||Q) evaluated by taking points from self (P) and k-neighbors in other (Q)
+        // H(P||Q): query points from self (P, size N), reference points from other (Q, size M)
         let ln_base = self.base.ln();
+        let n_p = self.nd.n;
         let n_q = other.nd.n;
-        if n_q == 0 {
-            // Python's reference size M is zero: digamma(0) and division by M
-            // yield NaN even when P has no points.
+        if n_p == 0 || n_q == 0 {
+            // Empty query or reference cloud yields NaN before the k-bound check.
             return f64::NAN;
         }
 
@@ -141,14 +169,8 @@ impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
         if self.ksg_type == KsgType::Type2 {
             psi_k -= 1.0 / (self.k as f64);
         }
+        let n_p_f = n_p as f64;
         let n_q_f = n_q as f64;
-
-        // Empty query cloud: the positive-distance sum is empty (Python sums
-        // over an empty slice and still divides by M).
-        if self.nd.n == 0 {
-            let hx = -psi_k + digamma(n_q_f) + v_m.ln();
-            return hx / ln_base;
-        }
 
         // SciPy KDTree returns infinite distances when k exceeds the reference
         // size; every query contributes log(inf), so the cross-entropy is inf.
@@ -173,9 +195,9 @@ impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
             )
         };
 
-        // Python sums `log(2 * distances)` only over positive distances and
-        // divides by the reference/tree size M (len Q), not by the number of
-        // positive distances. Zero distances still count in the denominator.
+        // Sum `log(2 * rho)` only over positive distances, then divide by the
+        // query cloud size N = len(P), not by the reference size M. Zero
+        // distances still count in the denominator N.
         let mut sum_ln_2rho = 0.0;
         for &r in &rho_k {
             if r > 0.0 {
@@ -183,7 +205,7 @@ impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
             }
         }
 
-        let hx = -psi_k + digamma(n_q_f) + v_m.ln() + (dimension as f64) * sum_ln_2rho / n_q_f;
+        let hx = -psi_k + digamma(n_q_f) + v_m.ln() + (dimension as f64) * sum_ln_2rho / n_p_f;
 
         hx / ln_base
     }
@@ -200,8 +222,33 @@ impl<const K: usize> KozachenkoLeonenkoEntropy<K> {
     /// cross-entropy with a non-empty query P, finite results require
     /// `k <= len(Q)`, and `k > len(P)` is permitted. When `k > len(Q)` with a
     /// non-empty query P the result is `+inf`, matching Python's KDTree parity
-    /// behavior. An empty query P yields the finite base constant even when
-    /// `k > len(Q)`.
+    /// behavior. If either the query cloud P (`len(P) == 0`) or reference cloud
+    /// Q (`len(Q) == 0`) is empty, cross-entropy returns `NaN` (checked before
+    /// the `k > len(Q)` bound).
+    ///
+    /// ## Cross-entropy normalization
+    ///
+    /// For query cloud P of size $N = \mathrm{len}(P)$ and reference cloud Q of
+    /// size $M = \mathrm{len}(Q)$ in dimension $m$, cross-entropy is estimated as
+    ///
+    /// $$H_{\mathrm{KL}}(P \parallel Q) = -\psi(k) + \psi(M) + \log(c_m) + \frac{m}{N} \sum_{\substack{i=1 \\ \rho_i > 0}}^{N} \log(2 \rho_i)$$
+    ///
+    /// where $\rho_i$ is the distance from the $i$-th query point to its
+    /// $k$-th nearest neighbour in Q and $c_m$ is the corresponding unit-ball
+    /// volume. The distance sum is averaged over the $N$ query points (1/N),
+    /// while digamma(M) provides the finite-sample correction and the unit-ball
+    /// term depends only on the dimension $m$ and the metric.
+    /// Zero distances are filtered out of the sum but remain in the denominator
+    /// $N$. For equal-size clouds this reduces to the usual self-entropy
+    /// convention. The normalization follows the nearest-neighbor
+    /// cross-entropy formulation of
+    /// [Leonenko et al., 2006](crate::guide::references#leonenko2006) and
+    /// [Leonenko et al., 2008](crate::guide::references#leonenko2008)
+    /// (1/N query average, reference size M, original log M convention), with
+    /// the digamma(M) finite-sample bias convention of
+    /// [Çadırcı & Singull, 2026](crate::guide::references#cadirci2026) and
+    /// practical kNN KL estimation guidance from
+    /// [Álvarez Chaves et al., 2024](crate::guide::references#alvarez_chaves2024).
     pub fn new(data: Array2<f64>, k: usize, noise_level: f64) -> Self {
         assert!(data.ncols() == K, "data.ncols() must equal K");
         assert!(k >= 1, "k must be >= 1");

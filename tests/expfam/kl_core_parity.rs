@@ -6,9 +6,13 @@
 //!
 //! Expected values were generated with the Python reference at
 //! `all/feat/rust-backend` `34b873f`
-//! (`infomeasure/estimators/entropy/kozachenko_leonenko.py`). They cover
-//! duplicate/zero-distance local/global semantics, constant data, unequal P/Q
-//! cross-entropy, small/empty N and k bounds, base scaling, and both metrics.
+//! (`infomeasure/estimators/entropy/kozachenko_leonenko.py`) plus the
+//! cross-entropy normalization update: the positive-distance sum is averaged
+//! over the query cloud size N = len(P), while digamma(M) provides the
+//! finite-sample correction and the unit-ball term depends only on dimension
+//! and metric. They cover duplicate/zero-distance local/global semantics,
+//! constant data, unequal P/Q cross-entropy in both directions, small/empty N
+//! and k bounds, base scaling, and both metrics.
 
 use approx::assert_abs_diff_eq;
 use ndarray::{Array1, Array2, array};
@@ -117,10 +121,10 @@ fn kl_global_2d_duplicates_both_metrics_match_python(
 }
 
 #[rstest]
-#[case(true, 2, 2.1339391183568757)]
-#[case(true, 5, 2.4662841656333)]
-#[case(false, 2, 2.3544727634596825)]
-#[case(false, 5, 2.686817810736106)]
+#[case(true, 2, 2.5592420108686467)]
+#[case(true, 5, 3.5994262484499497)]
+#[case(false, 2, 3.010824716158102)]
+#[case(false, 5, 4.051008953739403)]
 fn kl_cross_unequal_2d_matches_python(
     #[case] use_chebyshev: bool,
     #[case] k: usize,
@@ -141,9 +145,9 @@ fn kl_cross_unequal_2d_matches_python(
 }
 
 #[rstest]
-#[case(2, 1.911834312240971)]
-#[case(4, 1.5007283033744405)]
-#[case(6, 1.3106399450442907)]
+#[case(2, 2.2308114816247993)]
+#[case(4, 2.2419327972250715)]
+#[case(6, 2.311756080564772)]
 fn kl_cross_unequal_short_query_matches_python(#[case] k: usize, #[case] expected: f64) {
     let (p, q) = unequal_short_query();
     // k=6 exceeds len(P)=4 but satisfies len(P) < k <= len(Q)=8.
@@ -153,9 +157,9 @@ fn kl_cross_unequal_short_query_matches_python(#[case] k: usize, #[case] expecte
 }
 
 #[rstest]
-#[case(1, 1.0440175281636148)]
-#[case(3, 3.573766314736379)]
-#[case(4, 3.9747460961123067)]
+#[case(1, 1.438675430748474)]
+#[case(3, 1.953549824034856)]
+#[case(4, 1.9873730480561533)]
 fn kl_cross_unequal_long_query_matches_python(#[case] k: usize, #[case] expected: f64) {
     let (p, q) = unequal_long_query();
     let est_p = KozachenkoLeonenkoEntropy::<1>::new(p, k, 0.0).with_chebyshev(false);
@@ -167,34 +171,89 @@ fn kl_cross_unequal_long_query_matches_python(#[case] k: usize, #[case] expected
 fn kl_cross_constant_and_partial_duplicates_match_python() {
     let p_const = constant_input(3);
     let q_const = constant_input(3);
-    let est_p = KozachenkoLeonenkoEntropy::<1>::new(p_const, 2, 0.0).with_chebyshev(false);
-    let est_q = KozachenkoLeonenkoEntropy::<1>::new(q_const, 2, 0.0).with_chebyshev(false);
-    // All distances are zero; Python sums an empty slice and still divides by M.
+    let est_p = KozachenkoLeonenkoEntropy::<1>::new(p_const.clone(), 2, 0.0).with_chebyshev(false);
+    let est_q = KozachenkoLeonenkoEntropy::<1>::new(q_const.clone(), 2, 0.0).with_chebyshev(false);
+    // All distances are zero, so the distance sum is empty. The base constant
+    // depends only on the reference size M via digamma(M).
     assert_f64(est_p.cross_entropy(&est_q), 0.5);
+
+    // Unequal constant clouds: zero-distance sum contributes nothing, but
+    // digamma(M) changes with the reference length.
+    let est_q5 =
+        KozachenkoLeonenkoEntropy::<1>::new(constant_input(5), 2, 0.0).with_chebyshev(false);
+    assert_f64(est_p.cross_entropy(&est_q5), 1.083333333333333);
+    assert_f64(est_q5.cross_entropy(&est_p), 0.5);
+    let est_p_type2 = KozachenkoLeonenkoEntropy::<1>::new(p_const, 2, 0.0)
+        .with_type(KsgType::Type2)
+        .with_chebyshev(false);
+    let est_q5_type2 = KozachenkoLeonenkoEntropy::<1>::new(constant_input(5), 2, 0.0)
+        .with_type(KsgType::Type2)
+        .with_chebyshev(false);
+    assert_f64(est_p_type2.cross_entropy(&est_q5_type2), 1.583333333333333);
+    assert_f64(est_q5_type2.cross_entropy(&est_p_type2), 1.0);
 
     let p_dup = array![[1.0], [1.0], [2.0], [3.0]];
     let q_dup = array![[1.0], [1.0], [2.0], [3.0], [4.0]];
-    let est_p = KozachenkoLeonenkoEntropy::<1>::new(p_dup, 2, 0.0).with_chebyshev(false);
-    let est_q = KozachenkoLeonenkoEntropy::<1>::new(q_dup, 2, 0.0).with_chebyshev(false);
-    assert_f64(est_p.cross_entropy(&est_q), 1.3605922055573112);
+    let est_p = KozachenkoLeonenkoEntropy::<1>::new(p_dup.clone(), 2, 0.0).with_chebyshev(false);
+    let est_q = KozachenkoLeonenkoEntropy::<1>::new(q_dup.clone(), 2, 0.0).with_chebyshev(false);
+    assert_f64(est_p.cross_entropy(&est_q), 1.4299069236133057);
+    assert_f64(est_q.cross_entropy(&est_p), 1.3878510777812894);
 
-    let est_p = KozachenkoLeonenkoEntropy::<1>::new(array![[1.0], [1.0], [2.0], [3.0]], 2, 0.0)
+    let est_p = KozachenkoLeonenkoEntropy::<1>::new(p_dup, 2, 0.0)
         .with_type(KsgType::Type2)
         .with_chebyshev(false);
-    let est_q =
-        KozachenkoLeonenkoEntropy::<1>::new(array![[1.0], [1.0], [2.0], [3.0], [4.0]], 2, 0.0)
-            .with_type(KsgType::Type2)
+    let est_q = KozachenkoLeonenkoEntropy::<1>::new(q_dup, 2, 0.0)
+        .with_type(KsgType::Type2)
+        .with_chebyshev(false);
+    assert_f64(est_p.cross_entropy(&est_q), 1.9299069236133057);
+    assert_f64(est_q.cross_entropy(&est_p), 1.8878510777812894);
+}
+
+#[test]
+fn kl_cross_ksg_types_unequal_both_directions_match_python() {
+    let (p_short, q_long) = unequal_short_query();
+    let (p_long, q_short) = unequal_long_query();
+
+    for ksg_type in [KsgType::Type1, KsgType::Type2] {
+        let est_p_short = KozachenkoLeonenkoEntropy::<1>::new(p_short.clone(), 2, 0.0)
+            .with_type(ksg_type)
             .with_chebyshev(false);
-    assert_f64(est_p.cross_entropy(&est_q), 1.8605922055573112);
+        let est_q_long = KozachenkoLeonenkoEntropy::<1>::new(q_long.clone(), 2, 0.0)
+            .with_type(ksg_type)
+            .with_chebyshev(false);
+        let short_expected = if ksg_type == KsgType::Type1 {
+            2.2308114816247993
+        } else {
+            2.7308114816247993
+        };
+        assert_f64(est_p_short.cross_entropy(&est_q_long), short_expected);
+
+        let est_p_long = KozachenkoLeonenkoEntropy::<1>::new(p_long.clone(), 2, 0.0)
+            .with_type(ksg_type)
+            .with_chebyshev(false);
+        let est_q_short = KozachenkoLeonenkoEntropy::<1>::new(q_short.clone(), 2, 0.0)
+            .with_type(ksg_type)
+            .with_chebyshev(false);
+        let long_expected = if ksg_type == KsgType::Type1 {
+            2.119730112541045
+        } else {
+            2.619730112541045
+        };
+        assert_f64(est_p_long.cross_entropy(&est_q_short), long_expected);
+    }
 }
 
 #[test]
 fn kl_cross_chebyshev_partial_duplicates_match_python() {
     let p: Array2<f64> = array![[1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]];
     let q: Array2<f64> = array![[1.0, 1.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]];
-    let est_p = KozachenkoLeonenkoEntropy::<2>::new(p, 2, 0.0).with_chebyshev(true);
-    let est_q = KozachenkoLeonenkoEntropy::<2>::new(q, 2, 0.0).with_chebyshev(true);
-    assert_f64(est_p.cross_entropy(&est_q), 1.6378510777812894);
+    let est_p = KozachenkoLeonenkoEntropy::<2>::new(p.clone(), 2, 0.0).with_chebyshev(true);
+    let est_q = KozachenkoLeonenkoEntropy::<2>::new(q.clone(), 2, 0.0).with_chebyshev(true);
+    assert_f64(est_p.cross_entropy(&est_q), 1.7764805138932784);
+
+    let est_q_rev = KozachenkoLeonenkoEntropy::<2>::new(q, 2, 0.0).with_chebyshev(true);
+    let est_p_rev = KozachenkoLeonenkoEntropy::<2>::new(p, 2, 0.0).with_chebyshev(true);
+    assert_f64(est_q_rev.cross_entropy(&est_p_rev), 1.9423688222292457);
 }
 
 #[test]
@@ -228,19 +287,27 @@ fn kl_cross_empty_clouds_match_python() {
     let empty = Array2::<f64>::zeros((0, 1));
     let q3 = array![[0.0], [1.0], [2.0]];
 
-    // Empty query P with non-empty Q: positive-distance sum is empty; k may exceed Q.
+    // Empty query P gives NaN even with non-empty Q and even when k > len(Q)
+    // (the NaN check runs before the k-bound check).
     let est_empty =
         KozachenkoLeonenkoEntropy::<1>::new(empty.clone(), 4, 0.0).with_chebyshev(false);
     let est_q = KozachenkoLeonenkoEntropy::<1>::new(q3.clone(), 4, 0.0).with_chebyshev(false);
-    assert_f64(est_empty.cross_entropy(&est_q), -0.33333333333333315);
+    assert!(est_empty.cross_entropy(&est_q).is_nan());
 
-    // Empty reference Q gives NaN regardless of P.
+    // Empty reference Q gives NaN regardless of P (including k <= len(P)).
     let est_p = KozachenkoLeonenkoEntropy::<1>::new(q3, 1, 0.0).with_chebyshev(false);
     let est_q_empty =
         KozachenkoLeonenkoEntropy::<1>::new(empty.clone(), 1, 0.0).with_chebyshev(false);
     assert!(est_p.cross_entropy(&est_q_empty).is_nan());
-    let est_p_empty = KozachenkoLeonenkoEntropy::<1>::new(empty, 1, 0.0).with_chebyshev(false);
+    let est_p_empty =
+        KozachenkoLeonenkoEntropy::<1>::new(empty.clone(), 1, 0.0).with_chebyshev(false);
     assert!(est_p_empty.cross_entropy(&est_q_empty).is_nan());
+
+    // Both empty also NaN.
+    let est_p_empty_k1 =
+        KozachenkoLeonenkoEntropy::<1>::new(empty.clone(), 1, 0.0).with_chebyshev(false);
+    let est_q_empty_k1 = KozachenkoLeonenkoEntropy::<1>::new(empty, 1, 0.0).with_chebyshev(false);
+    assert!(est_p_empty_k1.cross_entropy(&est_q_empty_k1).is_nan());
 }
 
 #[test]
@@ -266,8 +333,8 @@ fn kl_global_base_scaling_matches_python(#[case] base: f64, #[case] expected: f6
 }
 
 #[rstest]
-#[case(2.0, 1.8908537491063817)]
-#[case(10.0, 0.5692036958947166)]
+#[case(2.0, 3.335159033175704)]
+#[case(10.0, 1.0039829092955697)]
 fn kl_cross_base_scaling_matches_python(#[case] base: f64, #[case] expected: f64) {
     let (p, q) = unequal_short_query();
     let est_p = KozachenkoLeonenkoEntropy::<1>::new(p, 6, 0.0)

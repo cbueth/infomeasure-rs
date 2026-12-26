@@ -209,8 +209,10 @@ fn renyi_cross_python_parity_unequal_short_query(#[case] k: usize, #[case] alpha
     assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-10);
 }
 
+// Live k=1 unequal-long-query parity is omitted because released Python
+// versions may fail on 1D KDTree results. The hardcoded k=1 coverage lives in
+// renyi_tsallis_core_parity.rs.
 #[rstest]
-#[case(1, 2.0)]
 #[case(3, 1.0)]
 #[case(4, 0.5)]
 fn renyi_cross_python_parity_unequal_long_query(#[case] k: usize, #[case] alpha: f64) {

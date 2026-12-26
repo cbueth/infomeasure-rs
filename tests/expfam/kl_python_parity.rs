@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use approx::assert_abs_diff_eq;
-use infomeasure::estimators::{GlobalValue, KozachenkoLeonenkoEntropy, KsgType, LocalValues};
+use infomeasure::estimators::{
+    CrossEntropy, GlobalValue, KozachenkoLeonenkoEntropy, KsgType, LocalValues,
+};
 use ndarray::{Array2, array};
 use rand::prelude::*;
 use rand_distr::Normal;
@@ -254,6 +256,39 @@ fn kl_duplicates_and_constant_global_local_python_parity() {
             );
         }
     }
+}
+
+// Published infomeasure 0.6.4 still uses the M denominator for cross-entropy,
+// so these unequal-length expectations are hardcoded from the new formula
+// instead of compared against live Python output.
+#[rstest]
+#[case(0, KsgType::Type1, 2.2308114816247993)]
+#[case(0, KsgType::Type2, 2.7308114816247993)]
+#[case(1, KsgType::Type1, 2.119730112541045)]
+#[case(1, KsgType::Type2, 2.619730112541045)]
+fn kl_cross_unequal_matches_formula(
+    #[case] direction: usize,
+    #[case] ksg_type: KsgType,
+    #[case] expected: f64,
+) {
+    let p_short = array![[0.0], [1.0], [2.0], [3.0]];
+    let q_long = array![[0.1], [1.1], [2.1], [3.1], [4.1], [5.1], [6.1], [7.1]];
+    let p_long = array![[0.2], [1.2], [2.2], [3.2], [4.2], [5.2], [6.2], [7.2]];
+    let q_short = array![[0.15], [1.15], [2.15], [3.15]];
+    let (p_data, q_data) = if direction == 0 {
+        (p_short, q_long)
+    } else {
+        (p_long, q_short)
+    };
+
+    let est_p = KozachenkoLeonenkoEntropy::<1>::new(p_data, 2, 0.0)
+        .with_type(ksg_type)
+        .with_chebyshev(false);
+    let est_q = KozachenkoLeonenkoEntropy::<1>::new(q_data, 2, 0.0)
+        .with_type(ksg_type)
+        .with_chebyshev(false);
+    let h_rust = est_p.cross_entropy(&est_q);
+    assert_abs_diff_eq!(h_rust, expected, epsilon = 1e-10);
 }
 
 #[test]
