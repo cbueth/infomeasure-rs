@@ -1005,3 +1005,601 @@ fn gpu_box_decimal_boundary_f32_documented_limitation() {
     let f32_diff = (0.4_f32 - 0.1_f32).abs();
     assert!(f32_diff <= f32_r);
 }
+
+// ---------------------------------------------------------------------------
+// Gaussian bandwidth scaling parity at extreme data scales
+// ---------------------------------------------------------------------------
+
+/// Python reference values for the large-scale 1-D sample
+/// `[0, 1e100, 2e100, 3e100]`.
+const LARGE_1D: [f64; 4] = [0.0, 1.0e100, 2.0e100, 3.0e100];
+
+#[test]
+fn gaussian_extreme_scale_1d_huge_and_normal_bandwidth_matches_python() {
+    // Huge finite bandwidth (1e100) with data scale 1e100: `cov * h^2` would
+    // overflow before Cholesky, but factoring h out keeps L0 and the density
+    // finite. Python density 3.090193616185517e-201, entropy
+    // 461.6913699438968.
+    let est = KernelEntropy::<1>::try_new_with_kernel_type(
+        Array1::from(LARGE_1D.to_vec()),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .expect("large-scale 1-D Gaussian with h=1e100 must factor unscaled covariance");
+    let expected_density = 3.090193616185517e-201;
+    assert_array_close(
+        est.kde_probability_density().as_slice().unwrap(),
+        &[expected_density; 4],
+        1e-12,
+        0.0,
+    );
+    assert_relative_eq!(
+        est.global_value(),
+        461.6913699438968,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+    // Unscaled stored Cholesky factor is finite and the normalization includes
+    // bandwidth exactly without intermediate `h^2` overflow.
+    let l = est
+        .cholesky_factor
+        .as_ref()
+        .expect("stored Cholesky factor");
+    assert!(l.iter().all(|v| v.is_finite()));
+    assert!(est.gaussian_normalization_factor().unwrap().is_finite());
+    assert_eq!(est.max_eigenvalue, f64::INFINITY);
+    // Squared Mahalanobis distance is (diff / (L0 * h))^2.
+    assert_relative_eq!(
+        est.calculate_mahalanobis_distance(&[0.0], &[1.0e100]),
+        6.0e-201,
+        epsilon = 1e-214,
+        max_relative = 1e-12
+    );
+
+    // Normal bandwidth on the same large-scale data (Python density
+    // 1.6294729574535097e-101 / 2.149871379919437e-101, entropy
+    // 231.93426207209632).
+    let normal_bw = KernelEntropy::<1>::try_new_with_kernel_type(
+        Array1::from(LARGE_1D.to_vec()),
+        "gaussian".to_string(),
+        1.0,
+    )
+    .unwrap();
+    assert_array_close(
+        normal_bw.kde_probability_density().as_slice().unwrap(),
+        &[
+            1.6294729574535097e-101,
+            2.149871379919437e-101,
+            2.149871379919437e-101,
+            1.6294729574535097e-101,
+        ],
+        1e-12,
+        0.0,
+    );
+    assert_relative_eq!(
+        normal_bw.global_value(),
+        231.93426207209632,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+
+    // Normal data with a huge bandwidth must also remain finite
+    // (Python density 3.090193616185517e-101, entropy 231.43286064449222).
+    let normal_data = KernelEntropy::<1>::try_new_with_kernel_type(
+        Array1::from(vec![0.0, 1.0, 2.0, 3.0]),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .unwrap();
+    assert_array_close(
+        normal_data.kde_probability_density().as_slice().unwrap(),
+        &[3.090193616185517e-101; 4],
+        1e-12,
+        0.0,
+    );
+    assert_relative_eq!(
+        normal_data.global_value(),
+        231.43286064449222,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+}
+
+#[test]
+fn gaussian_extreme_scale_2d_overflow_and_rank_reduction_match_python() {
+    // Reduced-rank 2-D: identical large-scale columns project onto one retained
+    // PCA component. Python density 2.1850968611841587e-201, entropy
+    // 462.0379435341768.
+    let rank1 = array![
+        [0.0, 0.0],
+        [1.0e100, 1.0e100],
+        [2.0e100, 2.0e100],
+        [3.0e100, 3.0e100]
+    ];
+    let est_rank1 = KernelEntropy::<2>::try_new_with_kernel_type(
+        rank1.clone(),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .expect("rank-reduced large-scale Gaussian with h=1e100");
+    assert_eq!(est_rank1.gaussian_effective_rank(), 1);
+    assert_array_close(
+        est_rank1.kde_probability_density().as_slice().unwrap(),
+        &[2.1850968611841587e-201; 4],
+        1e-11,
+        0.0,
+    );
+    assert_relative_eq!(
+        est_rank1.global_value(),
+        462.0379435341768,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+    let transform = est_rank1
+        .gaussian_transform
+        .as_ref()
+        .expect("rank-reduced transform");
+    assert!(
+        transform
+            .projected_cholesky
+            .iter()
+            .all(|value| value.is_finite())
+    );
+    assert!(transform.normalization_factor.is_finite());
+    assert!(transform.normalization_factor > 0.0);
+
+    // Full-rank 2-D with two large-scale independent columns: the scaled
+    // normalization exceeds f64 range. Python evaluates in log space and
+    // underflows every density to 0.0, yielding entropy 0.0.
+    let indep = array![
+        [0.0, 0.0],
+        [1.0e100, 2.0e100],
+        [2.0e100, 1.0e100],
+        [3.0e100, 3.0e100]
+    ];
+    let est_overflow = KernelEntropy::<2>::try_new_with_kernel_type(
+        indep.clone(),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .expect("large-scale 2-D Gaussian must not fail Cholesky");
+    assert_eq!(est_overflow.gaussian_effective_rank(), 2);
+    assert!(
+        est_overflow
+            .cholesky_factor
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|value| value.is_finite())
+    );
+    let norm = est_overflow
+        .gaussian_normalization_factor()
+        .expect("valid overflowed normalization");
+    assert!(norm.is_infinite() && norm.is_sign_positive());
+    assert_array_close(
+        est_overflow.kde_probability_density().as_slice().unwrap(),
+        &[0.0; 4],
+        0.0,
+        0.0,
+    );
+    assert_eq!(est_overflow.global_value(), 0.0);
+    assert_eq!(est_overflow.local_values().as_slice().unwrap(), &[0.0; 4]);
+
+    // Same full-rank 2-D data with normal bandwidth 1.0: Python density
+    // 5.952583425142816e-202 and entropy 463.3383634703729.
+    let est_normal_bw =
+        KernelEntropy::<2>::try_new_with_kernel_type(indep.clone(), "gaussian".to_string(), 1.0)
+            .unwrap();
+    assert_array_close(
+        est_normal_bw.kde_probability_density().as_slice().unwrap(),
+        &[5.952583425142816e-202; 4],
+        1e-11,
+        0.0,
+    );
+    assert_relative_eq!(
+        est_normal_bw.global_value(),
+        463.3383634703729,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+
+    // Underflow-safe bandwidth factor: tiny bandwidth 1e-200 on the same
+    // large-scale 2-D data expands the density back to finite order 1e198
+    // (Python 3.978873577297382e+198). Computing `h^2` first would underflow.
+    let est_tiny_bw = KernelEntropy::<2>::try_new_with_kernel_type(
+        indep.clone(),
+        "gaussian".to_string(),
+        1.0e-200,
+    )
+    .unwrap();
+    assert_array_close(
+        est_tiny_bw.kde_probability_density().as_slice().unwrap(),
+        &[3.978873577297382e198; 4],
+        1e-11,
+        0.0,
+    );
+    assert_relative_eq!(
+        est_tiny_bw.global_value(),
+        -457.2928471712799,
+        epsilon = 1e-9,
+        max_relative = 1e-11
+    );
+
+    // Full-rank 2-D where one column is huge and the other normal
+    // (non-collinear): Python density 2.135287630251531e-301 and entropy
+    // 692.319511632172. Here the normalization is ~1e300, still finite.
+    let mixed = array![[0.0, 0.0], [1.0e100, 1.0], [2.0e100, 1.0], [3.0e100, 0.0]];
+    let est_mixed =
+        KernelEntropy::<2>::try_new_with_kernel_type(mixed, "gaussian".to_string(), 1.0e100)
+            .expect("mixed-scale full-rank 2-D Gaussian");
+    assert_eq!(est_mixed.gaussian_effective_rank(), 2);
+    assert_array_close(
+        est_mixed.kde_probability_density().as_slice().unwrap(),
+        &[2.135287630251531e-301; 4],
+        1e-11,
+        0.0,
+    );
+    assert_relative_eq!(
+        est_mixed.global_value(),
+        692.319511632172,
+        epsilon = 1e-9,
+        max_relative = 1e-12
+    );
+}
+
+#[test]
+fn gaussian_extreme_scale_3d_and_4d_normalization_association_matches_python() {
+    // 3-D repro: each `diag(L) * h` is ~5e99 and their product ~1.25e299 is
+    // representable, but an unscaled-then-scaled accumulation overflows on the
+    // third diagonal before the final 1e-50 factor is applied. Python density
+    // 1.649613050930796e-301, entropy 692.5775722453855.
+    let d3 = array![
+        [0.0, 0.0, 0.0],
+        [1.0e150, 0.0, 0.0],
+        [0.0, 1.0e150, 0.0],
+        [0.0, 0.0, 1.0e150]
+    ];
+    let est3 =
+        KernelEntropy::<3>::try_new_with_kernel_type(d3.clone(), "gaussian".to_string(), 1.0e-50)
+            .expect("3-D unscaled covariance Cholesky");
+    let norm3 = est3
+        .gaussian_normalization_factor()
+        .expect("finite 3-D normalization");
+    assert!(norm3.is_finite() && norm3 > 0.0);
+    assert_array_close(
+        est3.kde_probability_density().as_slice().unwrap(),
+        &[1.649613050930796e-301; 4],
+        1e-11,
+        0.0,
+    );
+    assert_relative_eq!(
+        est3.global_value(),
+        692.5775722453855,
+        epsilon = 1e-9,
+        max_relative = 1e-12
+    );
+
+    // 3-D same large-scale data with bandwidth 1.0: true scaled normalization
+    // overflows, so all densities and entropy are 0.0 as in Python.
+    let est3_overflow =
+        KernelEntropy::<3>::try_new_with_kernel_type(d3.clone(), "gaussian".to_string(), 1.0)
+            .expect("3-D large-scale Gaussian must build without Cholesky failure");
+    assert!(
+        est3_overflow
+            .gaussian_normalization_factor()
+            .unwrap()
+            .is_infinite()
+    );
+    assert_array_close(
+        est3_overflow.kde_probability_density().as_slice().unwrap(),
+        &[0.0; 4],
+        0.0,
+        0.0,
+    );
+    assert_eq!(est3_overflow.global_value(), 0.0);
+
+    // 4-D analogous case: `diag(L) * h` is ~5e74 per axis; the direct product
+    // is ~6.25e298 finite while sequential unscaled scaling overflows before
+    // the last 1e-75 factor. Python density 1.8124884334800563e-301, entropy
+    // 692.4834122650096.
+    let d4 = array![
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0e150, 0.0, 0.0, 0.0],
+        [0.0, 1.0e150, 0.0, 0.0],
+        [0.0, 0.0, 1.0e150, 0.0],
+        [0.0, 0.0, 0.0, 1.0e150]
+    ];
+    let est4 =
+        KernelEntropy::<4>::try_new_with_kernel_type(d4.clone(), "gaussian".to_string(), 1.0e-75)
+            .expect("4-D unscaled covariance Cholesky");
+    let norm4 = est4
+        .gaussian_normalization_factor()
+        .expect("finite 4-D normalization");
+    assert!(norm4.is_finite() && norm4 > 0.0);
+    assert_array_close(
+        est4.kde_probability_density().as_slice().unwrap(),
+        &[1.8124884334800563e-301; 5],
+        1e-11,
+        0.0,
+    );
+    assert_relative_eq!(
+        est4.global_value(),
+        692.4834122650096,
+        epsilon = 1e-9,
+        max_relative = 1e-12
+    );
+
+    // 4-D large-scale data with bandwidth 0.7 overflows normalization as in
+    // Python: zero densities and zero entropy.
+    let est4_overflow =
+        KernelEntropy::<4>::try_new_with_kernel_type(d4, "gaussian".to_string(), 0.7)
+            .expect("4-D large-scale Gaussian must build");
+    assert!(
+        est4_overflow
+            .gaussian_normalization_factor()
+            .unwrap()
+            .is_infinite()
+    );
+    assert_eq!(est4_overflow.global_value(), 0.0);
+
+    // Normal 3-D data at non-unit bandwidths stays parity-exact.
+    let normal3 = array![
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0]
+    ];
+    for (bw, expected_density, expected_entropy) in [
+        (0.7, 0.48410094578872276, 0.7254618283331237),
+        (2.0, 0.04984098927006373, 2.998917555782115),
+    ] {
+        let est = KernelEntropy::<3>::try_new_with_kernel_type(
+            normal3.clone(),
+            "gaussian".to_string(),
+            bw,
+        )
+        .unwrap();
+        assert_array_close(
+            est.kde_probability_density().as_slice().unwrap(),
+            &[expected_density; 4],
+            1e-11,
+            0.0,
+        );
+        assert_relative_eq!(
+            est.global_value(),
+            expected_entropy,
+            epsilon = 1e-10,
+            max_relative = 1e-12
+        );
+    }
+}
+
+#[test]
+fn deferred_invalid_compatibility_estimator_preserves_nan_local_values() {
+    for est in [
+        KernelEntropy::<1>::new_with_kernel_type(
+            Array1::from(vec![0.0, 1.0]),
+            "invalid".to_string(),
+            1.0,
+        ),
+        KernelEntropy::<1>::new_with_kernel_type(
+            Array1::from(vec![0.0, 1.0]),
+            "gaussian".to_string(),
+            0.0,
+        ),
+        KernelEntropy::<1>::new_with_kernel_type(
+            Array1::from(vec![0.0, 0.0]),
+            "gaussian".to_string(),
+            1.0,
+        ),
+    ] {
+        assert!(est.validation_error.is_some());
+        assert!(est.kde_probability_density().iter().all(|v| v.is_nan()));
+        assert!(est.local_values().iter().all(|v| v.is_nan()));
+        assert!(est.box_kernel_local_values().iter().all(|v| v.is_nan()));
+        assert!(
+            est.gaussian_kernel_local_values()
+                .iter()
+                .all(|v| v.is_nan())
+        );
+        assert!(est.global_value().is_nan());
+    }
+}
+
+#[test]
+fn gaussian_extreme_scale_cross_and_self_match_python() {
+    // 1-D cross-entropy with Q large-scale h=1e100 and P query points spanning
+    // the distribution: every query density is 3.090193616185517e-201 and the
+    // cross-entropy equals the Python reference 461.6913699438968.
+    let q = array![[0.0_f64], [1.0e100], [2.0e100], [3.0e100]];
+    let p = array![[0.0_f64], [0.5e100], [1.0e100], [5.0e100]];
+    let q_est =
+        KernelEntropy::<1>::try_new_with_kernel_type(q, "gaussian".to_string(), 1.0e100).unwrap();
+    assert_array_close(
+        q_est
+            .try_evaluate_density_at_points(&p)
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[3.090193616185517e-201; 4],
+        1e-12,
+        0.0,
+    );
+    assert_relative_eq!(
+        q_est.try_cross_entropy_at_points(&p).unwrap(),
+        461.6913699438968,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+    // Trait cross-entropy path uses the same stored whitened evaluation.
+    let p_est = KernelEntropy::<1>::try_new_with_kernel_type(
+        Array1::from(LARGE_1D.to_vec()),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .unwrap();
+    assert_relative_eq!(
+        p_est.cross_entropy(&q_est),
+        461.6913699438968,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+
+    // Rank-reduced 2-D cross-entropy, Python reference 462.0379435341768.
+    let q2 = array![
+        [0.0_f64, 0.0],
+        [1.0e100, 1.0e100],
+        [2.0e100, 2.0e100],
+        [3.0e100, 3.0e100]
+    ];
+    let p2 = array![
+        [0.0_f64, 0.0],
+        [0.5e100, 0.5e100],
+        [1.0e100, 1.0e100],
+        [5.0e100, 5.0e100]
+    ];
+    let q2_est =
+        KernelEntropy::<2>::try_new_with_kernel_type(q2, "gaussian".to_string(), 1.0e100).unwrap();
+    assert_eq!(q2_est.gaussian_effective_rank(), 1);
+    assert_array_close(
+        q2_est
+            .try_evaluate_density_at_points(&p2)
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[2.1850968611841587e-201; 4],
+        1e-11,
+        0.0,
+    );
+    assert_relative_eq!(
+        q2_est.try_cross_entropy_at_points(&p2).unwrap(),
+        462.0379435341768,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+
+    // Overflowed normalization gives zero query density and zero
+    // cross-entropy (Python maps zero densities to zero log contribution).
+    let q_overflow = array![
+        [0.0_f64, 0.0],
+        [1.0e100, 2.0e100],
+        [2.0e100, 1.0e100],
+        [3.0e100, 3.0e100]
+    ];
+    let q_overflow_est = KernelEntropy::<2>::try_new_with_kernel_type(
+        q_overflow.clone(),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .unwrap();
+    assert_array_close(
+        q_overflow_est
+            .try_evaluate_density_at_points(&q_overflow)
+            .unwrap()
+            .as_slice()
+            .unwrap(),
+        &[0.0; 4],
+        0.0,
+        0.0,
+    );
+    assert_eq!(
+        q_overflow_est
+            .try_cross_entropy_at_points(&q_overflow)
+            .unwrap(),
+        0.0
+    );
+}
+
+#[test]
+fn box_extreme_scale_unaffected_by_gaussian_factoring() {
+    // Box kernel counts only self within radius h/2: density = 1/(4*h).
+    // Python 1-D reference density 2.5e-101, entropy 231.64480366052445.
+    let est1 = KernelEntropy::<1>::try_new(Array1::from(LARGE_1D.to_vec()), 1.0e100).unwrap();
+    assert_array_close(
+        est1.kde_probability_density().as_slice().unwrap(),
+        &[2.5e-101; 4],
+        1e-14,
+        0.0,
+    );
+    assert_relative_eq!(
+        est1.global_value(),
+        231.64480366052445,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+
+    // Python 2-D reference density 2.5e-201, entropy 461.90331295992905.
+    let indep = array![
+        [0.0, 0.0],
+        [1.0e100, 2.0e100],
+        [2.0e100, 1.0e100],
+        [3.0e100, 3.0e100]
+    ];
+    let est2 = KernelEntropy::<2>::try_new(indep, 1.0e100).unwrap();
+    assert_array_close(
+        est2.kde_probability_density().as_slice().unwrap(),
+        &[2.5e-201; 4],
+        1e-14,
+        0.0,
+    );
+    assert_relative_eq!(
+        est2.global_value(),
+        461.90331295992905,
+        epsilon = 1e-10,
+        max_relative = 1e-12
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gaussian_extreme_scale_gpu_falls_back_to_finite_cpu_density() {
+    // Above the Gaussian GPU gate, the normalization and whitened scale exceed
+    // f32 range for this model; the GPU job must decline and the CPU path must
+    // return the same finite f64 result as force_cpu. If no adapter is present
+    // the default path already uses CPU and still matches.
+    let mut data = Vec::with_capacity(1200);
+    for i in 0..300 {
+        for &x in &LARGE_1D {
+            data.push(x + i as f64 * 1.0e94);
+        }
+    }
+    let default_est = KernelEntropy::<1>::try_new_with_kernel_type(
+        Array1::from(data.clone()),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .unwrap();
+    let mut cpu_est = KernelEntropy::<1>::try_new_with_kernel_type(
+        Array1::from(data),
+        "gaussian".to_string(),
+        1.0e100,
+    )
+    .unwrap();
+    cpu_est.set_force_cpu(true);
+    let via_default = default_est.kde_probability_density();
+    let via_cpu = cpu_est.kde_probability_density();
+    assert!(via_cpu.iter().all(|v| v.is_finite()));
+    for (a, b) in via_default.iter().zip(via_cpu.iter()) {
+        assert_relative_eq!(*a, *b, epsilon = 1e-12, max_relative = 1e-12);
+    }
+}
+
+#[test]
+fn gaussian_extreme_scale_normalization_underflow_matches_python() {
+    // Small-scale 2-D data with bandwidth 1e-200 underflows the scaled
+    // normalization to zero. Python/SciPy returns NaN densities and the
+    // entropy estimator maps NaN local contributions to 0.0.
+    let data = array![[0.0, 0.0], [1.0, 1.0], [2.0, 0.0], [3.0, 1.0]];
+    let est = KernelEntropy::<2>::try_new_with_kernel_type(data, "gaussian".to_string(), 1.0e-200)
+        .expect("unscaled Cholesky succeeds even when bandwidth scaling underflows");
+    let densities = est.kde_probability_density();
+    assert!(
+        densities.iter().all(|v| v.is_nan()),
+        "densities={densities:?} norm={:?}",
+        est.gaussian_normalization_factor()
+    );
+    assert_eq!(est.global_value(), 0.0);
+    assert_eq!(est.local_values().as_slice().unwrap(), &[0.0; 4]);
+    let p = array![[0.0_f64, 0.0], [1.0, 1.0]];
+    assert_eq!(est.try_cross_entropy_at_points(&p).unwrap(), 0.0);
+}

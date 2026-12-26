@@ -38,6 +38,10 @@ gpu = ["dep:wgpu", "dep:pollster", "dep:futures-intrusive", "dep:bytemuck"]
 # or where the GPU tier does not apply. See the `parallel` entry in the crate
 # docs (guide) for the wgpu-vs-rayon guidance.
 parallel = ["dep:rayon"]
+# Opt-in runtime-dimensional kernel measure API. Off by default so core Rust
+# consumers do not compile the 32 const-K runtime dispatch monomorphizations;
+# language bindings enable this feature when they need dynamic dimensions.
+kernel-runtime = []
 profiling = ["dep:pprof"]
 
 [dependencies.pprof]

@@ -179,3 +179,22 @@ fn test_kernel_cte_gpu_parity(#[values("box", "gaussian")] kernel_type: &str) {
         est.local_values()
     });
 }
+
+#[rstest]
+#[cfg(feature = "gpu")]
+fn test_kernel_gaussian_non_unit_bandwidth_gpu_parity(#[values(0.7, 2.0)] bandwidth: f64) {
+    assert_hardware_gpu_adapter();
+    let (x, y) = generate_correlated(SIZE, 0.5, 46);
+    let x_arr = Array1::from(x);
+    let y_arr = Array1::from(y);
+
+    assert_gpu_matches_cpu(&format!("mi_kernel/gaussian/bw={bandwidth}"), |force_cpu| {
+        let mut est = MutualInformation::new_kernel_with_type(
+            &[x_arr.clone(), y_arr.clone()],
+            "gaussian".to_string(),
+            bandwidth,
+        );
+        est.set_force_cpu(force_cpu);
+        est.local_values()
+    });
+}

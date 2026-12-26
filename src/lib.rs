@@ -97,11 +97,16 @@
 //!   Preferred for dense, large-N work on machines with a hardware adapter.
 //! - `parallel`: Enable CPU data-parallelism (rayon) for query-parallel
 //!   estimator loops. Use it for GPU-less builds or below the GPU size gate.
+//! - `kernel-runtime`: Enable the runtime-dimensional kernel measure API
+//!   (`estimators::approaches::kernel::runtime`). Off by default so core
+//!   consumers do not compile the 32 const-generic runtime dispatch
+//!   monomorphizations; intended for language bindings and dynamic-dimension
+//!   callers.
 //!
-//! Both are opt-in and produce identical results to the plain CPU path; when
-//! both are enabled the GPU tier decides first and `parallel` only covers the
-//! CPU fallback. See the [Acceleration guide](crate::guide::performance) for
-//! the selection guidance and thread-count control.
+//! `gpu` and `parallel` are opt-in and produce identical results to the plain
+//! CPU path; when both are enabled the GPU tier decides first and `parallel`
+//! only covers the CPU fallback. See the [Acceleration guide](crate::guide::performance)
+//! for the selection guidance and thread-count control.
 //!
 //! # Python Compatibility
 //!

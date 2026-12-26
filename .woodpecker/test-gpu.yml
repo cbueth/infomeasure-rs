@@ -54,7 +54,7 @@ steps:
       # `parallel` lets the forced-CPU baseline in the parity tests use all
       # threads; the GPU tier dispatches before `parallel`, so the GPU paths are
       # unchanged (see estimators::gpu gate docs).
-      - cargo build -j 8 --workspace --features gpu,parallel
+      - cargo build -j 8 --workspace --features gpu,parallel,kernel-runtime
 
   - name: test
     image: codeberg.org/cbueth/infomeasure-rs:stable
@@ -75,5 +75,5 @@ steps:
       # (`estimators::gpu`), so concurrent cases share one device. Measured on
       # the runner: 1 thread 300 s, 4 threads 91 s, 8 threads 79 s, all rc=0 —
       # the old single-thread restriction (per-test devices) no longer applies.
-      - cargo test -j 8 --features gpu,parallel --test all_tests gpu -- --test-threads 4
-      - cargo test -j 8 --features gpu,parallel --test all_tests discrete_gpu_batch_matches_cpu -- --ignored --test-threads 1
+      - cargo test -j 8 --features gpu,parallel,kernel-runtime --test all_tests gpu -- --test-threads 4
+      - cargo test -j 8 --features gpu,parallel,kernel-runtime --test all_tests discrete_gpu_batch_matches_cpu -- --ignored --test-threads 1
