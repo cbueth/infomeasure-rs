@@ -114,6 +114,7 @@ use ndarray_stats::CorrelationExt;
 /// evaluation. No user-supplied input should panic; invalid data, configuration
 /// or degenerate Gaussian covariance is reported through this type instead.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum KernelError {
     /// Bandwidth must be a finite positive number.
     InvalidBandwidth {
@@ -163,6 +164,77 @@ pub enum KernelError {
     },
     /// A query call was given zero points.
     EmptyQueryPoints,
+    /// The runtime-dimensional API supports dimensions `1..=32` per density
+    /// space; the requested space has more columns.
+    UnsupportedDimension {
+        /// Total number of columns in the rejected density space.
+        dimension: usize,
+    },
+    /// A worker policy requested an invalid worker count (`0`).
+    InvalidWorkers {
+        /// Rejected worker count.
+        workers: usize,
+    },
+    /// Building or entering a scoped Rayon worker pool failed.
+    WorkerPoolFailed {
+        /// Requested worker count.
+        workers: usize,
+        /// Underlying thread-pool construction detail.
+        detail: String,
+    },
+    /// The Gaussian eigenvalue threshold must be finite and non-negative.
+    InvalidEigenThreshold {
+        /// Rejected threshold value.
+        threshold: f64,
+    },
+    /// A variable/condition group supplied fewer non-empty blocks than required.
+    TooFewVariables {
+        /// Minimum number of blocks required.
+        minimum: usize,
+        /// Number of blocks actually supplied.
+        actual: usize,
+    },
+    /// One input block has zero columns.
+    EmptyColumns {
+        /// Index of the offending block within its group.
+        block: usize,
+    },
+    /// Input blocks or time series have mismatched sample counts.
+    RowCountMismatch {
+        /// Row count of the first block.
+        expected: usize,
+        /// Row count of the mismatching block.
+        actual: usize,
+    },
+    /// Embedding histories or step size are not positive.
+    InvalidHistory {
+        /// Requested source history length.
+        src_hist: usize,
+        /// Requested destination history length.
+        dest_hist: usize,
+        /// Requested condition history length.
+        cond_hist: usize,
+        /// Requested step size.
+        step: usize,
+    },
+    /// Embedding delay/row arithmetic overflowed `usize`.
+    HistoryOverflow,
+    /// Embedded space dimension arithmetic overflowed `usize`.
+    DimensionOverflow,
+    /// The embedding delay is not smaller than the time-series length.
+    HistoryTooLong {
+        /// Number of available samples.
+        n_samples: usize,
+        /// Required delay `max(history) * step`.
+        max_delay: usize,
+    },
+    /// Internal column-plan indexing fell outside validated bounds.
+    IndexOutOfBounds {
+        /// Offending row index.
+        row: usize,
+        /// Offending column index.
+        column: usize,
+    },
 }
 
 impl fmt::Display for KernelError {
@@ -202,6 +274,55 @@ impl fmt::Display for KernelError {
                 )
             }
             Self::EmptyQueryPoints => write!(f, "query points must not be empty"),
+            Self::UnsupportedDimension { dimension } => write!(
+                f,
+                "kernel runtime API supports 1..=32 dimensions per space, got {dimension}"
+            ),
+            Self::InvalidWorkers { workers } => {
+                write!(f, "kernel worker count must be at least 1, got {workers}")
+            }
+            Self::WorkerPoolFailed { workers, detail } => write!(
+                f,
+                "failed to create scoped worker pool with {workers} workers: {detail}"
+            ),
+            Self::InvalidEigenThreshold { threshold } => write!(
+                f,
+                "Gaussian eigenvalue threshold must be finite and non-negative, got {threshold}"
+            ),
+            Self::TooFewVariables { minimum, actual } => write!(
+                f,
+                "kernel runtime requires at least {minimum} variable block(s), got {actual}"
+            ),
+            Self::EmptyColumns { block } => {
+                write!(f, "kernel input block {block} has zero columns")
+            }
+            Self::RowCountMismatch { expected, actual } => write!(
+                f,
+                "input row counts must match: expected {expected}, got {actual}"
+            ),
+            Self::InvalidHistory {
+                src_hist,
+                dest_hist,
+                cond_hist,
+                step,
+            } => write!(
+                f,
+                "history lengths and step size must be positive integers \
+                 (src_hist={src_hist}, dest_hist={dest_hist}, cond_hist={cond_hist}, step={step})"
+            ),
+            Self::HistoryOverflow => write!(f, "embedding history/step arithmetic overflowed"),
+            Self::DimensionOverflow => write!(f, "embedded dimension arithmetic overflowed"),
+            Self::HistoryTooLong {
+                n_samples,
+                max_delay,
+            } => write!(
+                f,
+                "embedding history demands max_delay={max_delay} but only {n_samples} samples are available"
+            ),
+            Self::IndexOutOfBounds { row, column } => write!(
+                f,
+                "kernel column plan index ({row}, {column}) is out of bounds"
+            ),
         }
     }
 }
@@ -216,7 +337,10 @@ impl std::error::Error for KernelError {}
 /// data/queries onto that subspace, and evaluates a Gaussian KDE in the projected
 /// coordinates. `projection` is the row-major `effective_dim × K` matrix of
 /// retained eigenvectors (`z = projection * x`); `projected_cholesky` is the
-/// row-major lower Cholesky factor of the projected covariance scaled by `h²`.
+/// row-major lower Cholesky factor of the **unscaled** projected covariance.
+/// Bandwidth is applied separately during whitening (`rhs / bandwidth` before
+/// the triangular solve) and in `normalization_factor`, matching
+/// `scipy.stats.gaussian_kde`'s decomposition of `L_h = L_0 * h`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GaussianTransform<const K: usize> {
     /// Effective dimensionality after dropping eigenvalues <= 1e-10.
@@ -225,13 +349,21 @@ pub struct GaussianTransform<const K: usize> {
     pub projection: Vec<f64>,
     /// Mean of projected data; entries `>= effective_dim` are zero.
     pub projected_mean: [f64; K],
-    /// Row-major `effective_dim × effective_dim` lower Cholesky factor.
+    /// Row-major `effective_dim × effective_dim` lower Cholesky factor of the
+    /// unscaled projected covariance.
     pub projected_cholesky: Vec<f64>,
-    /// `(2π)^(effective_dim/2) * prod(diag(projected_cholesky))`.
+    /// `(2π)^(effective_dim/2) * prod(diag(projected_cholesky) * bandwidth)`.
+    /// May be `+inf` when the product overflows to a zero-density model (as in
+    /// Python) or `0.0` when it underflows.
     pub normalization_factor: f64,
 }
 
 type CteObservations = (Array2<f64>, Array2<f64>, Array2<f64>, Array2<f64>);
+
+/// Default absolute covariance-eigenvalue threshold matching the Python
+/// reference (`1e-10`). Shared by the const-K engine and the runtime API
+/// (re-exported as `kernel::runtime::DEFAULT_GAUSSIAN_EIGEN_THRESHOLD`).
+pub const DEFAULT_GAUSSIAN_EIGEN_THRESHOLD: f64 = 1.0e-10;
 
 /// Prepared Gaussian kernel state produced by full-rank or rank-reduced models.
 struct GaussianParts<const K: usize> {
@@ -259,10 +391,14 @@ fn normalize_kernel_type(kernel_type: &str) -> Result<String, KernelError> {
     }
 }
 
-fn densities_to_local_entropy(densities: Array1<f64>) -> Array1<f64> {
+fn densities_to_local_entropy(densities: Array1<f64>, preserve_nan: bool) -> Array1<f64> {
+    // Python reference: zero densities are replaced by NaN before `-log`,
+    // then NaN local contributions (including NaN densities from degenerate
+    // underflow) are mapped to 0. Deferred-invalid compatibility estimators
+    // keep NaN locals instead so their invalid state remains observable.
     densities.mapv(|d| {
         if d.is_nan() {
-            f64::NAN
+            if preserve_nan { f64::NAN } else { 0.0 }
         } else if d > 0.0 {
             -d.ln()
         } else {
@@ -351,6 +487,74 @@ fn forward_solve(
         out[i] = (rhs[i] - sum) / diag;
     }
     Ok(())
+}
+
+/// Density normalization factor from `dim` positive diagonal entries:
+///
+/// `(2π)^(dim/2) * prod_i (diag_i * bandwidth)`
+///
+/// Each diagonal is scaled by the bandwidth before accumulation, matching
+/// `scipy.stats.gaussian_kde`'s `L_h = L_0 * h` decomposition and avoiding
+/// premature overflow/underflow of `bandwidth^dim` or of an unscaled partial
+/// product. If the direct product still leaves the f64 range mid-accumulation
+/// (e.g. highly anisotropic diagonals), a log-space fallback computes the
+/// final product without intermediate overflow/underflow.
+///
+/// Returns `None` if a diagonal is non-positive/non-finite, `Some(+inf)` when
+/// the final product overflows (zero-density model in Python), and `Some(0.0)`
+/// when it underflows.
+fn gaussian_normalization_from_diagonals(
+    diagonals: impl Iterator<Item = f64>,
+    dim: usize,
+    bandwidth: f64,
+) -> Option<f64> {
+    let mut det_l = 1.0;
+    let mut log_det = 0.0;
+    let mut direct_ok = true;
+    let log_bandwidth = bandwidth.ln();
+    let mut count = 0usize;
+    for diag in diagonals {
+        count += 1;
+        if !diag.is_finite() || diag <= 0.0 {
+            return None;
+        }
+        log_det += diag.ln() + log_bandwidth;
+        if direct_ok {
+            let scaled = diag * bandwidth;
+            if !scaled.is_finite() || scaled == 0.0 {
+                direct_ok = false;
+            } else {
+                det_l *= scaled;
+                if !det_l.is_finite() || det_l == 0.0 {
+                    direct_ok = false;
+                }
+            }
+        }
+    }
+    if count != dim {
+        return None;
+    }
+    let factor = if direct_ok {
+        (2.0 * std::f64::consts::PI).powf(dim as f64 / 2.0) * det_l
+    } else {
+        ((dim as f64 / 2.0) * (2.0 * std::f64::consts::PI).ln() + log_det).exp()
+    };
+    if factor.is_nan() || factor < 0.0 {
+        None
+    } else {
+        Some(factor)
+    }
+}
+
+/// Density normalization factor for an unscaled covariance Cholesky factor
+/// `L` (row stride `stride`, dimension `dim`).
+fn gaussian_normalization_from_unscaled_cholesky(
+    l: &[f64],
+    stride: usize,
+    dim: usize,
+    bandwidth: f64,
+) -> Option<f64> {
+    gaussian_normalization_from_diagonals((0..dim).map(|i| l[i * stride + i]), dim, bandwidth)
 }
 
 /// Minimum number of query points before the CPU density loops are split across
@@ -538,7 +742,7 @@ impl<
         if densities_invalid(&[&p_yp], n) {
             return None;
         }
-        let yf_yp_views = [yf.view(), yp.view()];
+        let yf_yp_views = [yp.view(), yf.view()];
         let yf_yp = concatenate_columns(&yf_yp_views)?;
         let mut yf_yp_est = self.new_est::<D_YF_YP>(yf_yp);
         yf_yp_est.set_force_cpu(self.force_cpu);
@@ -580,7 +784,7 @@ impl<
             {
                 return f64::NAN;
             }
-            let joint_views = [yf.view(), xp.view(), yp.view()];
+            let joint_views = [xp.view(), yp.view(), yf.view()];
             let joint_all = match concatenate_columns(&joint_views) {
                 Some(data) => data,
                 None => return f64::NAN,
@@ -746,9 +950,9 @@ impl<
             None => return nan_vector(n_hint),
         };
         let n = yf.nrows();
-        let joint_views = [yf.view(), xp.view(), yp.view()];
+        let joint_views = [xp.view(), yp.view(), yf.view()];
         let xp_yp_views = [xp.view(), yp.view()];
-        let yf_yp_views = [yf.view(), yp.view()];
+        let yf_yp_views = [yp.view(), yf.view()];
         let joint_all = match concatenate_columns(&joint_views) {
             Some(data) => data,
             None => return nan_vector(n),
@@ -976,7 +1180,7 @@ impl<
         if densities_invalid(&[&p_yp_zp], n) {
             return None;
         }
-        let yf_yp_zp_views = [yf.view(), yp.view(), zp.view()];
+        let yf_yp_zp_views = [yp.view(), yf.view(), zp.view()];
         let yf_yp_zp = concatenate_columns(&yf_yp_zp_views)?;
         let mut yf_yp_zp_est = self.new_est::<D_YF_YP_ZP>(yf_yp_zp);
         yf_yp_zp_est.set_force_cpu(self.force_cpu);
@@ -1024,7 +1228,7 @@ impl<
             {
                 return f64::NAN;
             }
-            let joint_views = [yf.view(), xp.view(), yp.view(), zp.view()];
+            let joint_views = [xp.view(), yp.view(), yf.view(), zp.view()];
             let joint_all = match concatenate_columns(&joint_views) {
                 Some(data) => data,
                 None => return f64::NAN,
@@ -1206,10 +1410,10 @@ impl<
             None => return nan_vector(n_hint),
         };
         let n = yf.nrows();
-        let joint_views = [yf.view(), xp.view(), yp.view(), zp.view()];
+        let joint_views = [xp.view(), yp.view(), yf.view(), zp.view()];
         let xp_yp_zp_views = [xp.view(), yp.view(), zp.view()];
         let yp_zp_views = [yp.view(), zp.view()];
-        let yf_yp_zp_views = [yf.view(), yp.view(), zp.view()];
+        let yf_yp_zp_views = [yp.view(), yf.view(), zp.view()];
         let joint_all = match concatenate_columns(&joint_views) {
             Some(data) => data,
             None => return nan_vector(n),
@@ -1862,8 +2066,11 @@ pub struct KernelEntropy<const K: usize> {
     pub tree: KdTreeKernel<K>,
     /// Standard deviations of the data in each dimension (used for Gaussian kernel scaling)
     pub std_devs: [f64; K],
-    /// Lower triangular matrix L from Cholesky decomposition of scaled covariance matrix (Σ * h^2),
-    /// stored flat row-major (length K*K) for cache-friendly Mahalanobis forward substitution.
+    /// Lower triangular matrix L from Cholesky decomposition of the **unscaled**
+    /// covariance matrix (Σ), stored flat row-major (length K*K) for cache-friendly
+    /// Mahalanobis forward substitution. Bandwidth is applied separately by
+    /// dividing centered points/differences by `bandwidth` before solving and in
+    /// the normalization factor (`L_h = L * h`), avoiding `Σ * h^2` overflow.
     /// `None` for box kernels and rank-reduced Gaussian models (see [`Self::gaussian_transform`]).
     pub cholesky_factor: Option<Vec<f64>>,
     /// Largest eigenvector scale retained for the Gaussian covariance, kept for API
@@ -1871,11 +2078,12 @@ pub struct KernelEntropy<const K: usize> {
     pub max_eigenvalue: f64,
     /// Sample mean per dimension (used by the Gaussian whitening transform); `None` for box kernel
     pub mean: Option<[f64; K]>,
-    /// Data points transformed by `y = L⁻¹(x - mean)` (or the corresponding
-    /// rank-reduced transform padded with zeros beyond the effective rank);
-    /// `Some` only for the Gaussian kernel when a covariance factorization is
-    /// available. In whitened space the Mahalanobis distance is a plain
-    /// Euclidean distance.
+    /// Data points transformed by `y = L⁻¹((x - mean) / h)` where `L` is the
+    /// stored **unscaled** Cholesky factor (or the corresponding rank-reduced
+    /// transform `L_p⁻¹((proj(x) - mean_p) / h)` padded with zeros beyond the
+    /// effective rank); `Some` only for the Gaussian kernel when a covariance
+    /// factorization is available. In whitened space the Mahalanobis distance
+    /// is a plain Euclidean distance.
     pub whitened_points: Option<Vec<[f64; K]>>,
     /// KD-tree built on `whitened_points`, retained for API compatibility.
     /// CPU and GPU density evaluation now use the full whitened point set
@@ -1941,6 +2149,31 @@ impl<const K: usize> JointEntropy for KernelEntropy<K> {
     }
 }
 impl<const K: usize> KernelEntropy<K> {
+    /// Internal constructor used by the runtime-dimensional API. It builds the
+    /// const-K density engine directly from already validated, finite points
+    /// without materialising an intermediate `Array2` matrix.
+    #[cfg(feature = "kernel-runtime")]
+    pub(crate) fn try_from_points_with_runtime_config(
+        points: Vec<[f64; K]>,
+        kernel_type: &str,
+        bandwidth: f64,
+        eigen_threshold: f64,
+    ) -> Result<Self, KernelError> {
+        validate_bandwidth(bandwidth)?;
+        normalize_kernel_type(kernel_type)?;
+        if !eigen_threshold.is_finite() || eigen_threshold < 0.0 {
+            return Err(KernelError::InvalidEigenThreshold {
+                threshold: eigen_threshold,
+            });
+        }
+        if points.is_empty() {
+            return Err(KernelError::EmptyData);
+        }
+        let (estimator, result) =
+            Self::build_from_points_with_threshold(points, kernel_type, bandwidth, eigen_threshold);
+        result.map(|()| estimator)
+    }
+
     /// Creates a new KernelEntropy estimator with the default "box" kernel
     ///
     /// # Arguments
@@ -2145,6 +2378,35 @@ impl<const K: usize> KernelEntropy<K> {
         kernel_type: &str,
         bandwidth: f64,
     ) -> (Self, Result<(), KernelError>) {
+        Self::build_from_points_with(points, kernel_type, bandwidth, Self::build_gaussian_parts)
+    }
+
+    #[cfg(feature = "kernel-runtime")]
+    fn build_from_points_with_threshold(
+        points: Vec<[f64; K]>,
+        kernel_type: &str,
+        bandwidth: f64,
+        eigen_threshold: f64,
+    ) -> (Self, Result<(), KernelError>) {
+        Self::build_from_points_with(
+            points,
+            kernel_type,
+            bandwidth,
+            |points, means, bandwidth| {
+                Self::build_gaussian_parts_with_threshold(points, means, bandwidth, eigen_threshold)
+            },
+        )
+    }
+
+    fn build_from_points_with<G>(
+        points: Vec<[f64; K]>,
+        kernel_type: &str,
+        bandwidth: f64,
+        build_gaussian: G,
+    ) -> (Self, Result<(), KernelError>)
+    where
+        G: FnOnce(&[[f64; K]], &[f64; K], f64) -> Result<GaussianParts<K>, KernelError>,
+    {
         let n_samples = points.len();
         let (means, std_devs) = Self::compute_means_and_std_devs(&points);
         let raw_kernel_lower = kernel_type.to_lowercase();
@@ -2201,7 +2463,7 @@ impl<const K: usize> KernelEntropy<K> {
         };
 
         if normalized_kernel == "gaussian" {
-            match Self::build_gaussian_parts(&points, &means, bandwidth) {
+            match build_gaussian(&points, &means, bandwidth) {
                 Ok(parts) => {
                     let estimator = Self {
                         points,
@@ -2268,6 +2530,29 @@ impl<const K: usize> KernelEntropy<K> {
         means: &[f64; K],
         bandwidth: f64,
     ) -> Result<GaussianParts<K>, KernelError> {
+        Self::build_gaussian_parts_with_filter(points, means, bandwidth, |value| {
+            value > DEFAULT_GAUSSIAN_EIGEN_THRESHOLD
+        })
+    }
+
+    #[cfg(feature = "kernel-runtime")]
+    fn build_gaussian_parts_with_threshold(
+        points: &[[f64; K]],
+        means: &[f64; K],
+        bandwidth: f64,
+        eigen_threshold: f64,
+    ) -> Result<GaussianParts<K>, KernelError> {
+        Self::build_gaussian_parts_with_filter(points, means, bandwidth, |value| {
+            value > eigen_threshold
+        })
+    }
+
+    fn build_gaussian_parts_with_filter(
+        points: &[[f64; K]],
+        means: &[f64; K],
+        bandwidth: f64,
+        retain_eigenvalue: impl Fn(f64) -> bool,
+    ) -> Result<GaussianParts<K>, KernelError> {
         let n_samples = points.len();
         if n_samples < 2 {
             return Err(KernelError::TooFewSamples {
@@ -2300,7 +2585,7 @@ impl<const K: usize> KernelEntropy<K> {
             order.sort_by(|&a, &b| eigenvalues[b].total_cmp(&eigenvalues[a]));
             let retained: Vec<usize> = order
                 .into_iter()
-                .filter(|&idx| eigenvalues[idx] > 1.0e-10)
+                .filter(|&idx| retain_eigenvalue(eigenvalues[idx]))
                 .collect();
             if retained.is_empty() {
                 return Err(KernelError::EffectiveRankZero);
@@ -2322,7 +2607,10 @@ impl<const K: usize> KernelEntropy<K> {
             Self::build_full_rank_gaussian_parts(points, means, &cov, bandwidth, max_scaled)
         } else {
             let variance = cov[[0, 0]];
-            if !variance.is_finite() || variance <= 0.0 {
+            // Univariate Gaussian policy mirrors the multivariate rule (and the
+            // Python reference's absolute eigen-threshold policy): a variance at
+            // or below the rank threshold is rank zero, not only exact zero/negative.
+            if !variance.is_finite() || !retain_eigenvalue(variance) {
                 return Err(KernelError::EffectiveRankZero);
             }
             let max_scaled = variance * bandwidth * bandwidth;
@@ -2337,8 +2625,12 @@ impl<const K: usize> KernelEntropy<K> {
         bandwidth: f64,
         max_eigenvalue: f64,
     ) -> Result<GaussianParts<K>, KernelError> {
-        let scaled_cov = cov * (bandwidth * bandwidth);
-        let l = scaled_cov
+        // Factor bandwidth out of the covariance before Cholesky: the scaled
+        // factor is L_h = L_0 * h, so factorizing the unscaled covariance
+        // avoids intermediate `cov * h^2` overflow/underflow. Python's
+        // `scipy.stats.gaussian_kde` uses the same unscaled factor and applies
+        // the bandwidth during evaluation.
+        let l = cov
             .cholesky(UPLO::Lower)
             .map_err(|error| KernelError::CholeskyFailed {
                 detail: format!("{error}"),
@@ -2348,7 +2640,7 @@ impl<const K: usize> KernelEntropy<K> {
         for point in points {
             let mut rhs = [0.0; K];
             for dim in 0..K {
-                rhs[dim] = point[dim] - means[dim];
+                rhs[dim] = (point[dim] - means[dim]) / bandwidth;
             }
             let mut y = [0.0; K];
             forward_solve(&cholesky_flat, K, K, &rhs, &mut y)?;
@@ -2401,19 +2693,24 @@ impl<const K: usize> KernelEntropy<K> {
                 .map_err(|_| KernelError::CovarianceFailed {
                     detail: "empty projected covariance input".to_string(),
                 })?;
-        let scaled_cov = projected_cov * (bandwidth * bandwidth);
-        let l = scaled_cov
-            .cholesky(UPLO::Lower)
-            .map_err(|error| KernelError::CholeskyFailed {
-                detail: format!("projected covariance: {error}"),
-            })?;
+        // Factor bandwidth out of projected covariance scaling too (see
+        // full-rank path): Cholesky acts on the unscaled projected covariance.
+        let l =
+            projected_cov
+                .cholesky(UPLO::Lower)
+                .map_err(|error| KernelError::CholeskyFailed {
+                    detail: format!("projected covariance: {error}"),
+                })?;
         let projected_cholesky: Vec<f64> = l.iter().copied().collect();
-        let mut det_l = 1.0;
-        for i in 0..effective_dim {
-            det_l *= projected_cholesky[i * effective_dim + i];
-        }
-        let normalization_factor =
-            (2.0 * std::f64::consts::PI).powf(effective_dim as f64 / 2.0) * det_l;
+        let normalization_factor = gaussian_normalization_from_unscaled_cholesky(
+            &projected_cholesky,
+            effective_dim,
+            effective_dim,
+            bandwidth,
+        )
+        .ok_or_else(|| KernelError::CovarianceFailed {
+            detail: "invalid projected covariance Cholesky diagonal".to_string(),
+        })?;
 
         let mut projected_mean = [0.0; K];
         for (component, mean_val) in projected_mean.iter_mut().enumerate().take(effective_dim) {
@@ -2428,7 +2725,7 @@ impl<const K: usize> KernelEntropy<K> {
         for z in &z_points {
             let mut rhs = [0.0; K];
             for component in 0..effective_dim {
-                rhs[component] = z[component] - projected_mean[component];
+                rhs[component] = (z[component] - projected_mean[component]) / bandwidth;
             }
             let mut y = [0.0; K];
             forward_solve(
@@ -2530,7 +2827,7 @@ impl<const K: usize> KernelEntropy<K> {
                 for (dim, &p1_dim) in p1.iter().enumerate() {
                     acc += transform.projection[base + dim] * (p1_dim - p2[dim]);
                 }
-                *projected_val = acc;
+                *projected_val = acc / self.bandwidth;
             }
             let mut z = [0.0; K];
             for i in 0..r {
@@ -2552,7 +2849,7 @@ impl<const K: usize> KernelEntropy<K> {
             // L is flat row-major (length K*K); with const generic K the loops unroll.
             let mut diff = [0.0; K];
             for dim in 0..K {
-                diff[dim] = p1[dim] - p2[dim];
+                diff[dim] = (p1[dim] - p2[dim]) / self.bandwidth;
             }
 
             let mut z = [0.0; K];
@@ -2651,37 +2948,30 @@ impl<const K: usize> KernelEntropy<K> {
         }
     }
 
-    /// Computes `(2π)^(r/2) * |det L|` used as the Gaussian density
-    /// normalization factor (density is divided by `N` times this factor).
-    /// Returns `None` if the stored covariance factorization is invalid.
+    /// Computes the Gaussian density normalization factor
+    /// `(2π)^(r/2) * ∏ᵢ(diag(L)ᵢ * bandwidth)`, where `L` is the stored
+    /// unscaled Cholesky factor and `r` is the effective rank (density is
+    /// divided by `N` times this factor).
+    ///
+    /// Returns `None` if the stored covariance factorization is invalid or
+    /// missing, `Some(+inf)` when the scaled product overflows (zero-density
+    /// model, matching Python), and `Some(0.0)` when it underflows.
     pub fn gaussian_normalization_factor(&self) -> Option<f64> {
         if self.kernel_type != "gaussian" || self.validation_error.is_some() {
             return None;
         }
         if let Some(ref transform) = self.gaussian_transform {
             let factor = transform.normalization_factor;
-            return (factor.is_finite() && factor > 0.0).then_some(factor);
+            return (!factor.is_nan() && factor >= 0.0).then_some(factor);
         }
-        let mut det_l = 1.0;
         if let Some(ref l) = self.cholesky_factor {
-            for i in 0..K {
-                let diag = l[i * (K + 1)];
-                if !diag.is_finite() || diag <= 0.0 {
-                    return None;
-                }
-                det_l *= diag;
-            }
-        } else {
-            for std_dev in &self.std_devs {
-                let scaled = (self.bandwidth * std_dev).abs();
-                if !scaled.is_finite() || scaled <= 0.0 {
-                    return None;
-                }
-                det_l *= scaled;
-            }
+            return gaussian_normalization_from_unscaled_cholesky(l, K, K, self.bandwidth);
         }
-        let factor = (2.0 * std::f64::consts::PI).powf(K as f64 / 2.0) * det_l;
-        (factor.is_finite() && factor > 0.0).then_some(factor)
+        gaussian_normalization_from_diagonals(
+            self.std_devs.iter().map(|std_dev| std_dev.abs()),
+            K,
+            self.bandwidth,
+        )
     }
 
     fn try_whiten_point(&self, point: &[f64; K]) -> Result<[f64; K], KernelError> {
@@ -2694,7 +2984,7 @@ impl<const K: usize> KernelEntropy<K> {
                 for (dim, &point_dim) in point.iter().enumerate() {
                     z += transform.projection[base + dim] * point_dim;
                 }
-                *rhs_val = z - transform.projected_mean[component];
+                *rhs_val = (z - transform.projected_mean[component]) / self.bandwidth;
             }
             let mut y = [0.0; K];
             forward_solve(
@@ -2711,7 +3001,7 @@ impl<const K: usize> KernelEntropy<K> {
             })?;
             let mut rhs = [0.0; K];
             for dim in 0..K {
-                rhs[dim] = point[dim] - mean[dim];
+                rhs[dim] = (point[dim] - mean[dim]) / self.bandwidth;
             }
             let mut y = [0.0; K];
             forward_solve(l, K, K, &rhs, &mut y)?;
@@ -2889,10 +3179,23 @@ impl<const K: usize> KernelEntropy<K> {
                     detail: "missing or invalid Gaussian normalization".to_string(),
                 })?;
         let normalization = self.n_samples as f64 * normalization_factor;
-        if !normalization.is_finite() || normalization <= 0.0 {
+        if normalization.is_nan() || normalization < 0.0 {
             return Err(KernelError::CovarianceFailed {
                 detail: "invalid Gaussian normalization".to_string(),
             });
+        }
+        if normalization.is_infinite() {
+            // The normalization factor overflowed while the scaled covariance
+            // is finite (e.g. large-scale 2-D data with a huge bandwidth).
+            // Python's log-space evaluation underflows every density to 0.0;
+            // zero densities then give zero entropy via the local-value rule.
+            return Ok(Array1::zeros(points.len()));
+        }
+        if normalization == 0.0 {
+            // Bandwidth/scaling underflowed the normalization to zero. Python
+            // (SciPy) yields NaN densities here; the local-entropy mapping and
+            // runtime entropy formula both turn NaN densities into 0.
+            return Ok(Array1::from_elem(points.len(), f64::NAN));
         }
         if self.whitened_points.is_some()
             && (self.gaussian_transform.is_some() || self.cholesky_factor.is_some())
@@ -2993,6 +3296,43 @@ impl<const K: usize> KernelEntropy<K> {
         Ok(densities)
     }
 
+    /// Fallible self-density evaluation used by the runtime-dimensional API.
+    ///
+    /// It keeps the same GPU gating and `force_cpu` behavior as
+    /// [`Self::kde_probability_density`], but returns structured errors instead
+    /// of silently converting a failed CPU evaluation into a NaN array. If a GPU
+    /// path falls back internally to a NaN result, the fallible CPU path is
+    /// re-run to surface the underlying [`KernelError`].
+    #[cfg(feature = "kernel-runtime")]
+    pub(crate) fn try_kde_probability_density(&self) -> Result<Array1<f64>, KernelError> {
+        self.check_validation()?;
+        #[cfg(feature = "gpu")]
+        if !self.force_cpu {
+            use crate::estimators::gpu::{gpu_min_points_box, gpu_min_points_gaussian};
+            let gpu_density = if self.kernel_type == "box" && self.n_samples >= gpu_min_points_box()
+            {
+                Some(self.box_kernel_density_gpu())
+            } else if self.kernel_type == "gaussian" && self.n_samples >= gpu_min_points_gaussian()
+            {
+                Some(self.gaussian_kernel_density_gpu())
+            } else {
+                None
+            };
+            if let Some(density) = gpu_density
+                && !density.iter().any(|value| value.is_nan())
+            {
+                return Ok(density);
+            }
+        }
+        match self.kernel_type.as_str() {
+            "box" => self.try_box_density_at_points(&self.points),
+            "gaussian" => self.try_gaussian_density_at_points(&self.points),
+            other => Err(KernelError::UnsupportedKernel {
+                kernel_type: other.to_string(),
+            }),
+        }
+    }
+
     /// Computes local probability density values for each data point
     ///
     /// Note: The GPU size gates are adaptive (see `estimators::gpu`); their
@@ -3077,22 +3417,34 @@ impl<const K: usize> KernelEntropy<K> {
 
     /// Computes local entropy values using a box (uniform) kernel
     pub fn box_kernel_local_values(&self) -> Array1<f64> {
-        densities_to_local_entropy(self.kde_probability_density())
+        densities_to_local_entropy(
+            self.kde_probability_density(),
+            self.validation_error.is_some(),
+        )
     }
 
     /// Computes local entropy values using a Gaussian kernel
     pub fn gaussian_kernel_local_values(&self) -> Array1<f64> {
-        densities_to_local_entropy(self.kde_probability_density())
+        densities_to_local_entropy(
+            self.kde_probability_density(),
+            self.validation_error.is_some(),
+        )
     }
 
     /// Computes local entropy values using a box (uniform) kernel (CPU only)
     pub fn box_kernel_local_values_cpu(&self) -> Array1<f64> {
-        densities_to_local_entropy(self.box_kernel_density_cpu())
+        densities_to_local_entropy(
+            self.box_kernel_density_cpu(),
+            self.validation_error.is_some(),
+        )
     }
 
     /// Computes local entropy values using a Gaussian kernel (CPU only)
     pub fn gaussian_kernel_local_values_cpu(&self) -> Array1<f64> {
-        densities_to_local_entropy(self.gaussian_kernel_density_cpu())
+        densities_to_local_entropy(
+            self.gaussian_kernel_density_cpu(),
+            self.validation_error.is_some(),
+        )
     }
 
     /// Computes local entropy values using a box (uniform) kernel (LEGACY - DO NOT USE FOR NEW CODE)
@@ -3223,7 +3575,10 @@ impl<const K: usize> LocalValues for KernelEntropy<K> {
     fn local_values(&self) -> Array1<f64> {
         // The implementation now uses the centralized kde_probability_density method
         // which handles CPU/GPU dispatching and kernel type selection.
-        densities_to_local_entropy(self.kde_probability_density())
+        densities_to_local_entropy(
+            self.kde_probability_density(),
+            self.validation_error.is_some(),
+        )
     }
 }
 
@@ -3445,13 +3800,13 @@ mod tests {
                     for j in 0..i {
                         sum += l[base + j] * y[j];
                     }
-                    y[i] = (p[i] - mean[i] - sum) / l[base + i];
+                    y[i] = ((p[i] - mean[i]) / bw - sum) / l[base + i];
                 }
                 y
             };
             let y: Vec<[f64; 2]> = points.iter().map(whiten).collect();
             let det = l[0] * l[3];
-            let normalization = n as f64 * 2.0 * std::f64::consts::PI * det;
+            let normalization = n as f64 * 2.0 * std::f64::consts::PI * det * bw * bw;
             for (i, yi) in y.iter().enumerate() {
                 let sum: f64 = y
                     .iter()

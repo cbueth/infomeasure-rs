@@ -83,8 +83,14 @@ impl<const K: usize> KernelEntropy<K> {
             .gaussian_normalization_factor()
             .ok_or("invalid or missing Gaussian normalization")?;
         let normalization = (n as f64) * normalization_factor;
+        // Overflow -> CPU zeros; underflow/NaN -> CPU fallback so the f64
+        // semantics (including zero-density overflow models) are preserved.
         if !normalization.is_finite() || normalization <= 0.0 {
-            return Err("invalid Gaussian normalization".into());
+            return Err("invalid or out-of-range Gaussian normalization".into());
+        }
+        let normalization_f32 = normalization as f32;
+        if !normalization_f32.is_finite() || normalization_f32 <= 0.0 {
+            return Err("Gaussian normalization outside f32 range".into());
         }
 
         let wpoints = self
@@ -93,17 +99,23 @@ impl<const K: usize> KernelEntropy<K> {
             .ok_or("whitened points unavailable for Gaussian GPU path")?;
 
         // Compact flat layout: N * K f32 values, row-major (points[i*K + d]).
+        // Extreme scale/bandwidth whitening can exceed f32 range even when the
+        // f64 model is valid; decline the GPU job so the CPU path handles it.
         let mut points = Vec::with_capacity(wpoints.len() * K);
         for point in wpoints {
             for &val in point.iter() {
-                points.push(val as f32);
+                let val_f32 = val as f32;
+                if !val_f32.is_finite() {
+                    return Err("whitened point outside f32 range".into());
+                }
+                points.push(val_f32);
             }
         }
 
         let config = GpuConfig {
             point_count: n as u32,
             dim_count: K as u32,
-            normalization: normalization as f32,
+            normalization: normalization_f32,
             padding: 0,
         };
 

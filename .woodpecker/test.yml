@@ -28,7 +28,7 @@ when:
 # runners instead of one ~30 min monolith. `lib`/`noparallel` cover the unit
 # tests and the non-`parallel` build; `ordinal` carries the doctests.
 matrix:
-  TOPIC: [expfam, kernel, discrete, misc, ordinal, lib, noparallel]
+  TOPIC: [expfam, kernel, kernel-runtime, discrete, misc, ordinal, lib, noparallel]
 
 steps:
   - name: test
@@ -51,6 +51,12 @@ steps:
         case "$TOPIC" in
           expfam)   cargo test --test all_tests $F -- expfam:: ;;
           kernel)   cargo test --test all_tests $F -- kernel:: ;;
+          kernel-runtime)
+            cargo test --test all_tests --features kernel-runtime -- kernel::
+            cargo test --test all_tests --features parallel,kernel-runtime -- kernel::
+            cargo test --workspace --lib --features kernel-runtime
+            cargo test --workspace --lib --features parallel,kernel-runtime
+            ;;
           discrete)
             cargo test --test all_tests $F -- discrete:: discrete_mi_te::
             cargo test --test python_validation_discrete_estimators $F ;;
