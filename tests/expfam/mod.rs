@@ -4,6 +4,7 @@
 
 //! Module containing tests for exponential family entropy estimators.
 mod expfam_gpu_parity;
+mod kl_core_parity;
 mod kl_joint_cross_parity;
 mod kl_python_parity;
 mod ksg_parallel_parity;
@@ -13,5 +14,6 @@ mod ksg_test;
 mod python_validation_expfam;
 mod renyi_parity;
 mod renyi_python_parity;
+mod renyi_tsallis_core_parity;
 mod tsallis_parity;
 mod tsallis_python_parity;
