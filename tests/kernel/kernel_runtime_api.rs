@@ -1672,3 +1672,133 @@ fn runtime_parallel_gpu_worker_policies_match_forced_cpu() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Extreme-scale Gaussian bandwidth scaling parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn runtime_extreme_scale_gaussian_matches_python_across_worker_policies() {
+    let x = Array2::from_shape_vec((4, 1), vec![0.0, 1.0e100, 2.0e100, 3.0e100]).unwrap();
+    let cfg = cpu_config("gaussian", 1.0e100);
+    let expected_local = 461.6913699438968;
+    for policy in [
+        WorkerPolicy::Default,
+        WorkerPolicy::Serial,
+        WorkerPolicy::Threads(1),
+        WorkerPolicy::Threads(2),
+    ] {
+        let result = entropy(&[x.view()], &cfg, local_and_global(), policy).unwrap();
+        assert_result_matches(
+            &result,
+            expected_local,
+            &[expected_local; 4],
+            &format!("runtime extreme 1-D gaussian {policy:?}"),
+        );
+    }
+
+    // Query-only cross-entropy on the same extreme-scale Q model.
+    let p = Array2::from_shape_vec((4, 1), vec![0.0, 0.5e100, 1.0e100, 5.0e100]).unwrap();
+    for policy in [
+        WorkerPolicy::Default,
+        WorkerPolicy::Serial,
+        WorkerPolicy::Threads(2),
+    ] {
+        let cross = cross_entropy(&[p.view()], &[x.view()], &cfg, policy).unwrap();
+        assert_scalar_close(
+            cross.global,
+            expected_local,
+            &format!("runtime extreme 1-D gaussian cross {policy:?}"),
+        );
+        assert!(cross.local.is_none());
+    }
+
+    // Rank-reduced 2-D large-scale Gaussian parity.
+    let rank1 = Array2::from_shape_vec(
+        (4, 2),
+        vec![
+            0.0, 0.0, 1.0e100, 1.0e100, 2.0e100, 2.0e100, 3.0e100, 3.0e100,
+        ],
+    )
+    .unwrap();
+    let rank1_result = entropy(
+        &[rank1.view()],
+        &cfg,
+        local_and_global(),
+        WorkerPolicy::Default,
+    )
+    .unwrap();
+    assert_result_matches(
+        &rank1_result,
+        462.0379435341768,
+        &[462.0379435341768; 4],
+        "runtime extreme rank-reduced 2-D gaussian",
+    );
+
+    // Full-rank 2-D normalization overflow: Python density/entropy are 0.0.
+    let overflow = Array2::from_shape_vec(
+        (4, 2),
+        vec![
+            0.0, 0.0, 1.0e100, 2.0e100, 2.0e100, 1.0e100, 3.0e100, 3.0e100,
+        ],
+    )
+    .unwrap();
+    let overflow_result = entropy(
+        &[overflow.view()],
+        &cfg,
+        local_and_global(),
+        WorkerPolicy::Default,
+    )
+    .unwrap();
+    assert_result_matches(
+        &overflow_result,
+        0.0,
+        &[0.0; 4],
+        "runtime extreme 2-D gaussian overflow",
+    );
+    let overflow_cross = cross_entropy(
+        &[overflow.view()],
+        &[overflow.view()],
+        &cfg,
+        WorkerPolicy::Default,
+    )
+    .unwrap();
+    assert_eq!(overflow_cross.global, 0.0);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn runtime_extreme_scale_gaussian_gpu_eligible_falls_back_to_cpu() {
+    // Above the Gaussian GPU gate, extreme-scale normalization/whitened values
+    // exceed f32 range; the GPU job is declined and the CPU f64 result is used.
+    let mut data = Vec::with_capacity(1200);
+    for i in 0..300 {
+        for &x in &[0.0, 1.0e100, 2.0e100, 3.0e100] {
+            data.push(x + i as f64 * 1.0e94);
+        }
+    }
+    let data = Array2::from_shape_vec((1200, 1), data).unwrap();
+    let gpu_eligible = gpu_config("gaussian", 1.0e100);
+    let forced_cpu = cpu_config("gaussian", 1.0e100);
+    let via_gpu = entropy(
+        &[data.view()],
+        &gpu_eligible,
+        local_and_global(),
+        WorkerPolicy::Default,
+    )
+    .unwrap();
+    let via_cpu = entropy(
+        &[data.view()],
+        &forced_cpu,
+        local_and_global(),
+        WorkerPolicy::Serial,
+    )
+    .unwrap();
+    assert!(via_cpu.global.is_finite());
+    assert_result_matches(
+        &via_gpu,
+        via_cpu.global,
+        via_cpu.local.as_ref().unwrap().as_slice().unwrap(),
+        "runtime extreme gpu fallback",
+    );
+}
