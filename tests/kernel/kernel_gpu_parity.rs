@@ -15,11 +15,13 @@ use crate::test_helpers::assert_hardware_gpu_adapter;
 #[cfg(feature = "gpu")]
 use infomeasure::estimators::LocalValues;
 #[cfg(feature = "gpu")]
+use infomeasure::estimators::approaches::kernel::KernelEntropy;
+#[cfg(feature = "gpu")]
 use infomeasure::estimators::mutual_information::MutualInformation;
 #[cfg(feature = "gpu")]
 use infomeasure::estimators::transfer_entropy::TransferEntropy;
 #[cfg(feature = "gpu")]
-use ndarray::Array1;
+use ndarray::{Array1, Array2};
 #[cfg(feature = "gpu")]
 use rand::rngs::StdRng;
 #[cfg(feature = "gpu")]
@@ -194,6 +196,34 @@ fn test_kernel_gaussian_non_unit_bandwidth_gpu_parity(#[values(0.7, 2.0)] bandwi
             "gaussian".to_string(),
             bandwidth,
         );
+        est.set_force_cpu(force_cpu);
+        est.local_values()
+    });
+}
+
+#[test]
+#[cfg(feature = "gpu")]
+fn test_gaussian_rank_reduced_gpu_parity() {
+    assert_hardware_gpu_adapter();
+    let size = 2000usize;
+    let (x, y) = generate_correlated(size, 0.5, 42);
+    let a = [0.7, -1.1, 0.4, 1.3, -0.8, 0.9, -1.2, 0.5];
+    let b = [1.2, 0.5, -0.9, 0.3, 1.1, -0.6, 0.8, -0.4];
+    let mut data = Array2::<f64>::zeros((size, 8));
+    for i in 0..size {
+        for j in 0..8 {
+            data[[i, j]] = a[j] * x[i] + b[j] * y[i] + j as f64;
+        }
+    }
+
+    assert_gpu_matches_cpu("gaussian_rank2_k8", |force_cpu| {
+        let mut est = KernelEntropy::<8>::try_new_with_kernel_type(
+            data.clone(),
+            "gaussian".to_string(),
+            BANDWIDTH,
+        )
+        .expect("rank-2 Gaussian estimator");
+        assert_eq!(est.gaussian_effective_rank(), 2);
         est.set_force_cpu(force_cpu);
         est.local_values()
     });

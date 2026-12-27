@@ -98,12 +98,23 @@ impl<const K: usize> KernelEntropy<K> {
             .as_deref()
             .ok_or("whitened points unavailable for Gaussian GPU path")?;
 
-        // Compact flat layout: N * K f32 values, row-major (points[i*K + d]).
-        // Extreme scale/bandwidth whitening can exceed f32 range even when the
-        // f64 model is valid; decline the GPU job so the CPU path handles it.
-        let mut points = Vec::with_capacity(wpoints.len() * K);
+        // Rank-reduced models store zero padding beyond their effective PCA
+        // rank; upload only the contributing dimensions so the shader's
+        // row stride and inner loop both scale with the retained rank.
+        let effective_dims = self.gaussian_density_dimension();
+        let dims = if effective_dims == 0 {
+            K
+        } else {
+            effective_dims
+        };
+
+        // Compact flat layout: N * dims f32 values, row-major
+        // (points[i*dims + d]). Extreme scale/bandwidth whitening can exceed
+        // f32 range even when the f64 model is valid; decline the GPU job so
+        // the CPU path handles it.
+        let mut points = Vec::with_capacity(wpoints.len() * dims);
         for point in wpoints {
-            for &val in point.iter() {
+            for &val in point[..dims].iter() {
                 let val_f32 = val as f32;
                 if !val_f32.is_finite() {
                     return Err("whitened point outside f32 range".into());
@@ -114,7 +125,7 @@ impl<const K: usize> KernelEntropy<K> {
 
         let config = GpuConfig {
             point_count: n as u32,
-            dim_count: K as u32,
+            dim_count: dims as u32,
             normalization: normalization_f32,
             padding: 0,
         };
