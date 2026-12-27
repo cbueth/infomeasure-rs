@@ -6,6 +6,10 @@
 
 @cbueth
 
+### 💥 Breaking changes
+
+- feat(expfam)!: add runtime Minkowski metric support [[#135](https://codeberg.org/cbueth/infomeasure-rs/pulls/135)]
+
 ### ⚡ Performance
 
 - perf(kernel): remove redundant Gaussian tree/whitening work and cover rank-reduced GPU parity [[#136](https://codeberg.org/cbueth/infomeasure-rs/pulls/136)]
