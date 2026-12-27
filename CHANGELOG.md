@@ -1,10 +1,14 @@
 # Changelog
 
-## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-26
+## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-27
 
 ### ❤️ Thanks to all contributors! ❤️
 
 @cbueth
+
+### ⚡ Performance
+
+- perf(kernel): remove redundant Gaussian tree/whitening work and cover rank-reduced GPU parity [[#136](https://codeberg.org/cbueth/infomeasure-rs/pulls/136)]
 
 ### 📈 Enhancement
 
