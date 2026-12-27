@@ -566,6 +566,32 @@ fn gaussian_normalization_from_unscaled_cholesky(
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 const PARALLEL_DENSITY_MIN_QUERIES: usize = crate::estimators::parallel::PARALLEL_MIN_QUERIES;
 
+/// Minimum estimated Gaussian full-sum work
+/// (`queries * candidates * (effective_dimensions + exp_cost)`) before
+/// splitting queries across rayon workers. The extra `4` dimension-equivalents
+/// account for the per-pair `exp` cost, which dominates low-dimensional
+/// distance accumulation. Work-based gating lets small-P query-only
+/// cross-entropy and high-K evaluations parallelize when the full sum is large
+/// even below the box query-count threshold, while tiny calls stay sequential.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+const PARALLEL_GAUSSIAN_MIN_WORK: usize = 1 << 19;
+
+/// Per-candidate `exp` cost expressed in dimension-equivalents for the
+/// Gaussian work estimate.
+#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+const GAUSSIAN_EXP_WORK_EQUIV: usize = 4;
+
+/// Returns true when a Gaussian full-sum evaluation is large enough to amortize
+/// rayon splitting and more than one worker is available.
+#[cfg(feature = "parallel")]
+fn gaussian_parallel_eligible(queries: usize, candidates: usize, dimensions: usize) -> bool {
+    queries
+        .saturating_mul(candidates)
+        .saturating_mul(dimensions.max(1).saturating_add(GAUSSIAN_EXP_WORK_EQUIV))
+        >= PARALLEL_GAUSSIAN_MIN_WORK
+        && rayon::current_num_threads() > 1
+}
+
 /// Splits `n` queries into one chunk per rayon worker and evaluates `query` for
 /// each index, reusing one scratch buffer per chunk.
 ///
@@ -2062,7 +2088,9 @@ pub struct KernelEntropy<const K: usize> {
     /// Bandwidth parameter controlling the smoothness of the density estimate
     pub bandwidth: f64,
     /// KD-tree over the original `points` used by the exact inclusive box
-    /// kernel and by legacy nearest-neighbor helper computations.
+    /// kernel and by legacy nearest-neighbor helper computations. Gaussian
+    /// models store a one-point placeholder tree because their full-sum density
+    /// path evaluates stored whitened points directly.
     pub tree: KdTreeKernel<K>,
     /// Standard deviations of the data in each dimension (used for Gaussian kernel scaling)
     pub std_devs: [f64; K],
@@ -2410,19 +2438,17 @@ impl<const K: usize> KernelEntropy<K> {
         let n_samples = points.len();
         let (means, std_devs) = Self::compute_means_and_std_devs(&points);
         let raw_kernel_lower = kernel_type.to_lowercase();
-        let tree_result = KdTreeKernel::<K>::new_from_slice(&points);
         let config_result =
             validate_bandwidth(bandwidth).and_then(|()| normalize_kernel_type(kernel_type));
         let normalized_kernel = match config_result {
             Ok(kernel) => kernel,
             Err(error) => {
-                let tree = tree_result.unwrap_or_else(|_| Self::dummy_tree());
                 let estimator = Self {
                     points,
                     n_samples,
                     kernel_type: raw_kernel_lower,
                     bandwidth,
-                    tree,
+                    tree: Self::dummy_tree(),
                     std_devs,
                     cholesky_factor: None,
                     max_eigenvalue: 0.0,
@@ -2436,33 +2462,12 @@ impl<const K: usize> KernelEntropy<K> {
                 return (estimator, Err(error));
             }
         };
-        let tree = match tree_result {
-            Ok(tree) => tree,
-            Err(error) => {
-                let kernel_error = KernelError::CovarianceFailed {
-                    detail: format!("KD-tree construction failed: {error:?}"),
-                };
-                let estimator = Self {
-                    points,
-                    n_samples,
-                    kernel_type: normalized_kernel,
-                    bandwidth,
-                    tree: Self::dummy_tree(),
-                    std_devs,
-                    cholesky_factor: None,
-                    max_eigenvalue: 0.0,
-                    mean: None,
-                    whitened_points: None,
-                    whitened_tree: None,
-                    gaussian_transform: None,
-                    validation_error: Some(kernel_error.clone()),
-                    force_cpu: false,
-                };
-                return (estimator, Err(kernel_error));
-            }
-        };
 
         if normalized_kernel == "gaussian" {
+            // Full-sum Gaussian density uses `whitened_points` directly and
+            // never queries the original-space Kiddo tree, so skip building it
+            // (a one-point placeholder keeps the public field structural).
+            let tree = Self::dummy_tree();
             match build_gaussian(&points, &means, bandwidth) {
                 Ok(parts) => {
                     let estimator = Self {
@@ -2504,6 +2509,31 @@ impl<const K: usize> KernelEntropy<K> {
                 }
             }
         } else {
+            let tree = match KdTreeKernel::<K>::new_from_slice(&points) {
+                Ok(tree) => tree,
+                Err(error) => {
+                    let kernel_error = KernelError::CovarianceFailed {
+                        detail: format!("KD-tree construction failed: {error:?}"),
+                    };
+                    let estimator = Self {
+                        points,
+                        n_samples,
+                        kernel_type: normalized_kernel,
+                        bandwidth,
+                        tree: Self::dummy_tree(),
+                        std_devs,
+                        cholesky_factor: None,
+                        max_eigenvalue: 0.0,
+                        mean: None,
+                        whitened_points: None,
+                        whitened_tree: None,
+                        gaussian_transform: None,
+                        validation_error: Some(kernel_error.clone()),
+                        force_cpu: false,
+                    };
+                    return (estimator, Err(kernel_error));
+                }
+            };
             let max_std = std_devs.iter().cloned().fold(0.0f64, f64::max);
             let estimator = Self {
                 points,
@@ -3206,6 +3236,87 @@ impl<const K: usize> KernelEntropy<K> {
         }
     }
 
+    /// Effective Gaussian dimensions carried by stored whitened points
+    /// (retained PCA rank for rank-reduced models, `K` otherwise).
+    pub(crate) fn gaussian_density_dimension(&self) -> usize {
+        match &self.gaussian_transform {
+            Some(transform) => transform.effective_dim.min(K),
+            None => K,
+        }
+    }
+
+    #[inline]
+    fn gaussian_whitened_sum_full(query: &[f64; K], candidates: &[[f64; K]]) -> f64 {
+        let mut sum_k = 0.0;
+        for candidate in candidates {
+            let mut dist_sq = 0.0;
+            for dim in 0..K {
+                let diff = query[dim] - candidate[dim];
+                dist_sq += diff * diff;
+            }
+            sum_k += (-0.5 * dist_sq).exp();
+        }
+        sum_k
+    }
+
+    #[inline]
+    fn gaussian_whitened_sum_reduced(
+        query: &[f64; K],
+        candidates: &[[f64; K]],
+        dimensions: usize,
+    ) -> f64 {
+        let query = &query[..dimensions];
+        let mut sum_k = 0.0;
+        for candidate in candidates {
+            let candidate = &candidate[..dimensions];
+            let mut dist_sq = 0.0;
+            for dim in 0..dimensions {
+                let diff = query[dim] - candidate[dim];
+                dist_sq += diff * diff;
+            }
+            sum_k += (-0.5 * dist_sq).exp();
+        }
+        sum_k
+    }
+
+    /// Full Gaussian sum at one whitened query. Rank-reduced models only loop
+    /// over the retained PCA dimensions instead of the padded trailing zeros;
+    /// full-rank models keep the const-`K` loop.
+    #[inline]
+    fn gaussian_whitened_sum(query: &[f64; K], candidates: &[[f64; K]], dimensions: usize) -> f64 {
+        if dimensions == K {
+            Self::gaussian_whitened_sum_full(query, candidates)
+        } else {
+            Self::gaussian_whitened_sum_reduced(query, candidates, dimensions)
+        }
+    }
+
+    fn gaussian_whitened_density_from_queries(
+        &self,
+        queries: &[[f64; K]],
+        candidates: &[[f64; K]],
+        dimensions: usize,
+        normalization: f64,
+    ) -> Array1<f64> {
+        #[cfg(feature = "parallel")]
+        if gaussian_parallel_eligible(queries.len(), candidates.len(), dimensions) {
+            return parallel_chunked_queries(
+                queries.len(),
+                || (),
+                |_, i| {
+                    Self::gaussian_whitened_sum(&queries[i], candidates, dimensions) / normalization
+                },
+            );
+        }
+
+        let mut densities = Array1::<f64>::zeros(queries.len());
+        for (i, query) in queries.iter().enumerate() {
+            densities[i] =
+                Self::gaussian_whitened_sum(query, candidates, dimensions) / normalization;
+        }
+        densities
+    }
+
     /// Full-sum Gaussian density in whitened space: every training point
     /// contributes (no radius truncation), matching SciPy/Python exactly.
     fn try_gaussian_whitened_density_at_points(
@@ -3219,44 +3330,41 @@ impl<const K: usize> KernelEntropy<K> {
                 .ok_or_else(|| KernelError::CovarianceFailed {
                     detail: "missing whitened Gaussian points".to_string(),
                 })?;
-        let mut query_whitened = Vec::with_capacity(points.len());
-        for point in points {
-            query_whitened.push(self.try_whiten_point(point)?);
-        }
+        let dimensions = self.gaussian_density_dimension();
 
-        #[cfg(feature = "parallel")]
-        if points.len() >= PARALLEL_DENSITY_MIN_QUERIES && rayon::current_num_threads() > 1 {
-            return Ok(parallel_chunked_queries(
-                points.len(),
-                || (),
-                |_, i| {
-                    let query = &query_whitened[i];
-                    let mut sum_k = 0.0;
-                    for candidate in whitened_points {
-                        let mut dist_sq = 0.0;
-                        for dim in 0..K {
-                            let diff = query[dim] - candidate[dim];
-                            dist_sq += diff * diff;
-                        }
-                        sum_k += (-0.5 * dist_sq).exp();
-                    }
-                    sum_k / normalization
-                },
+        // Self-evaluation: stored whitened training points already are the
+        // whitened queries, so reuse them instead of whitening/allocating again.
+        if points.len() == self.points.len() && std::ptr::eq(points.as_ptr(), self.points.as_ptr())
+        {
+            return Ok(self.gaussian_whitened_density_from_queries(
+                whitened_points,
+                whitened_points,
+                dimensions,
+                normalization,
             ));
         }
 
-        let mut densities = Array1::<f64>::zeros(points.len());
-        for (i, query) in query_whitened.iter().enumerate() {
-            let mut sum_k = 0.0;
-            for candidate in whitened_points {
-                let mut dist_sq = 0.0;
-                for dim in 0..K {
-                    let diff = query[dim] - candidate[dim];
-                    dist_sq += diff * diff;
-                }
-                sum_k += (-0.5 * dist_sq).exp();
+        #[cfg(feature = "parallel")]
+        if gaussian_parallel_eligible(points.len(), whitened_points.len(), dimensions) {
+            let mut query_whitened = Vec::with_capacity(points.len());
+            for point in points {
+                query_whitened.push(self.try_whiten_point(point)?);
             }
-            densities[i] = sum_k / normalization;
+            return Ok(self.gaussian_whitened_density_from_queries(
+                &query_whitened,
+                whitened_points,
+                dimensions,
+                normalization,
+            ));
+        }
+
+        // Sequential arbitrary queries: whiten one query into a stack array and
+        // evaluate immediately, avoiding a temporary `Vec<[f64; K]>` of all queries.
+        let mut densities = Array1::<f64>::zeros(points.len());
+        for (i, point) in points.iter().enumerate() {
+            let query = self.try_whiten_point(point)?;
+            densities[i] =
+                Self::gaussian_whitened_sum(&query, whitened_points, dimensions) / normalization;
         }
         Ok(densities)
     }
@@ -3268,7 +3376,9 @@ impl<const K: usize> KernelEntropy<K> {
         normalization: f64,
     ) -> Result<Array1<f64>, KernelError> {
         #[cfg(feature = "parallel")]
-        if points.len() >= PARALLEL_DENSITY_MIN_QUERIES && rayon::current_num_threads() > 1 {
+        let dimensions = self.gaussian_density_dimension();
+        #[cfg(feature = "parallel")]
+        if gaussian_parallel_eligible(points.len(), self.points.len(), dimensions) {
             return Ok(parallel_chunked_queries(
                 points.len(),
                 || (),
