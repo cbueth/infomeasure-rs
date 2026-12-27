@@ -11,6 +11,7 @@ mod ksg_parallel_parity;
 mod ksg_parity;
 mod ksg_sanity;
 mod ksg_test;
+mod minkowski_metric;
 mod python_validation_expfam;
 mod renyi_parity;
 mod renyi_python_parity;

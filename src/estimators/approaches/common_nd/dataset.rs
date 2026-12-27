@@ -2,9 +2,16 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use kiddo::{Chebyshev, Donnelly, KdTree as KiddoKdTree, Manhattan, SquaredEuclidean, VecOfArenas};
+use kiddo::{
+    Chebyshev, Donnelly, KdTree as KiddoKdTree, Manhattan, Minkowski, SquaredEuclidean, VecOfArenas,
+};
 use ndarray::{Array1, Array2, ArrayView2, Axis};
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::{Arc, RwLock};
+
+use super::metric::{MinkowskiP, MinkowskiPKind};
+use super::runtime_tree::{RuntimeKdTree, RuntimeQueryScratch};
 
 /// KD-tree type for expfam estimators (nearest_n-heavy, k=3-10, tight queries).
 ///
@@ -40,6 +47,9 @@ pub struct NdDataset<const K: usize> {
     pub points: Vec<[f64; K]>,
     pub n: usize,
     pub tree: KdTreeExpfam<K>,
+    /// Lazily built runtime KD-trees keyed by the metric power bits, used for
+    /// arbitrary finite `p` that has no specialized kiddo metric.
+    runtime_trees: RwLock<HashMap<u64, Arc<RuntimeKdTree<K>>>>,
 }
 
 impl<const K: usize> NdDataset<K> {
@@ -53,7 +63,12 @@ impl<const K: usize> NdDataset<K> {
     pub fn from_points(points: Vec<[f64; K]>) -> Self {
         let n = points.len();
         let tree = KdTreeExpfam::<K>::new_from_slice(&points).unwrap();
-        Self { points, n, tree }
+        Self {
+            points,
+            n,
+            tree,
+            runtime_trees: RwLock::new(HashMap::new()),
+        }
     }
 
     /// Create an NdDataset from a 2D ndarray.
@@ -175,44 +190,88 @@ impl<const K: usize> NdDataset<K> {
         radii
     }
 
-    /// General Minkowski p (>0): O(N^2) fallback for arbitrary p (including fractional) to ensure parity.
-    pub fn kth_neighbor_radii_minkowski(&self, p: f64, k: usize) -> Vec<f64> {
-        assert!(p.is_finite() && p > 0.0, "Minkowski p must be > 0");
+    /// Return (or lazily build and cache) the runtime KD-tree for `metric`.
+    pub(crate) fn runtime_tree_for(&self, metric: MinkowskiP) -> Arc<RuntimeKdTree<K>> {
+        let metric = metric.canonicalize();
+        let key = metric.p().to_bits();
+        if let Some(tree) = self
+            .runtime_trees
+            .read()
+            .expect("runtime tree cache poisoned")
+            .get(&key)
+            .cloned()
+        {
+            return tree;
+        }
+        let tree = Arc::new(RuntimeKdTree::new(&self.points, metric));
+        self.runtime_trees
+            .write()
+            .expect("runtime tree cache poisoned")
+            .insert(key, Arc::clone(&tree));
+        tree
+    }
+
+    /// Cubic Minkowski metric (p=3): distance to k-th neighbor per point (self-excluded).
+    pub fn kth_neighbor_radii_three(&self, k: usize) -> Vec<f64> {
         assert!(k >= 1);
         if self.n == 0 {
             return Vec::new();
         }
         assert!(k < self.n, "k must be <= N-1 for self-queries");
 
-        // Fast paths for p≈1 and p≈2 using KD-tree
-        if (p - 1.0).abs() < 1e-12 {
-            return self.kth_neighbor_radii_manhattan(k);
+        let mut radii = Vec::with_capacity(self.n);
+        let max_qty = NonZeroUsize::new(k + 1).unwrap();
+        let mut scratch = self.tree.create_scratch::<Minkowski<3, f64>>();
+        for p in self.points.iter() {
+            let neigh = self
+                .tree
+                .query(p)
+                .nearest_n::<Minkowski<3, f64>>(max_qty)
+                .with_scratch(&mut scratch)
+                .execute();
+            radii.push(neigh[k].distance.powf(1.0 / 3.0));
         }
-        if (p - 2.0).abs() < 1e-12 {
-            return self.kth_neighbor_radii_euclidean(k);
-        }
+        radii
+    }
 
-        // Brute-force compute Lp distances row-wise
-        let mut out = Vec::with_capacity(self.n);
-        for i in 0..self.n {
-            // Collect distances to all other points
-            let mut dists: Vec<f64> = Vec::with_capacity(self.n - 1);
-            let xi = &self.points[i];
-            for j in 0..self.n {
-                if i == j {
-                    continue;
-                }
-                let mut acc = 0.0f64;
-                for (dim, &xi_val) in xi.iter().enumerate() {
-                    acc += (xi_val - self.points[j][dim]).abs().powf(p);
-                }
-                dists.push(acc.powf(1.0 / p));
-            }
-            // Select k-th smallest
-            dists.select_nth_unstable_by(k - 1, |a, b| a.partial_cmp(b).unwrap());
-            out.push(dists[k - 1]);
+    /// General Minkowski p (>= 1 or +inf): distance to k-th neighbor per point
+    /// (self-excluded). Common powers dispatch to specialized kiddo metrics;
+    /// arbitrary finite p uses the runtime KD-tree.
+    pub fn kth_neighbor_radii_minkowski(&self, p: f64, k: usize) -> Vec<f64> {
+        self.kth_neighbor_radii_with_metric(MinkowskiP::new(p), k)
+    }
+
+    /// Metric-aware variant of [`Self::kth_neighbor_radii_minkowski`].
+    ///
+    /// The metric is revalidated/canonicalized defensively on entry.
+    pub fn kth_neighbor_radii_with_metric(&self, metric: MinkowskiP, k: usize) -> Vec<f64> {
+        let metric = metric.canonicalize();
+        assert!(k >= 1, "k must be >= 1");
+        if self.n == 0 {
+            return Vec::new();
         }
-        out
+        assert!(k < self.n, "k must be <= N-1 for self-queries");
+
+        match metric.kind() {
+            MinkowskiPKind::One => self.kth_neighbor_radii_manhattan(k),
+            MinkowskiPKind::Two => self.kth_neighbor_radii_euclidean(k),
+            MinkowskiPKind::Three => self.kth_neighbor_radii_three(k),
+            MinkowskiPKind::Inf => self.kth_neighbor_radii_chebyshev(k),
+            MinkowskiPKind::General(_) => {
+                let tree = self.runtime_tree_for(metric);
+                let mut radii = Vec::with_capacity(self.n);
+                let mut scratch = RuntimeQueryScratch::with_capacity(k + 1);
+                for point in &self.points {
+                    // k+1 including self: the (k+1)-th nearest including the
+                    // point itself is the k-th nearest other point.
+                    let radius = tree
+                        .kth_neighbor_radius_with_scratch(point, k + 1, &mut scratch)
+                        .unwrap_or(f64::INFINITY);
+                    radii.push(radius);
+                }
+                radii
+            }
+        }
     }
 
     /// Chebyshev metric (L-infinity): distance to k-th neighbor per point (self-excluded)

@@ -61,6 +61,21 @@ fn assert_bit_identical(name: &str, f: impl Fn() -> f64 + Sync) {
 }
 
 #[rstest]
+fn ksg_metric_parallel_matches_sequential(#[values(1.0, 1.5, 2.0, 3.0, f64::INFINITY)] p: f64) {
+    let (x, y, z) = series();
+    assert_bit_identical("mi_ksg_metric", || {
+        MutualInformation::new_ksg(&[x.clone(), y.clone()], 3, 0.0)
+            .with_minkowski_p(p)
+            .global_value()
+    });
+    assert_bit_identical("cmi_ksg_metric", || {
+        MutualInformation::new_cmi_ksg(&[x.clone(), y.clone()], &z, 3, 0.0)
+            .with_minkowski_p(p)
+            .global_value()
+    });
+}
+
+#[rstest]
 #[rstest]
 fn ksg_mi_parallel_matches_sequential(#[values(1, 3, 10)] k: usize) {
     let (x, y, _) = series();

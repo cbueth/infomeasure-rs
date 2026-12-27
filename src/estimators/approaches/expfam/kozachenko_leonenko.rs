@@ -51,8 +51,9 @@ use crate::estimators::doc_macros::doc_snippets;
 use ndarray::{Array1, Array2};
 use statrs::function::gamma::digamma;
 
-use super::utils::{KsgType, unit_ball_volume_chebyshev_with_radius, unit_ball_volume_with_radius};
+use super::utils::{KsgType, unit_ball_volume_with_radius};
 use crate::estimators::approaches::common_nd::dataset::NdDataset;
+use crate::estimators::approaches::common_nd::metric::MinkowskiP;
 use crate::estimators::traits::{
     ConditionalMutualInformationEstimator, ConditionalTransferEntropyEstimator, CrossEntropy,
     GlobalValue, JointEntropy, LocalValues, MutualInformationEstimator, OptionalLocalValues,
@@ -89,7 +90,7 @@ pub struct KozachenkoLeonenkoEntropy<const K: usize> {
     pub ksg_type: KsgType,
     pub base: f64,
     pub noise_level: f64,
-    pub use_chebyshev: bool,
+    pub metric: MinkowskiP,
     /// Bypass the (opt-in) GPU kNN tier for this estimator.
     pub force_cpu: bool,
 }
@@ -121,12 +122,8 @@ impl<const K: usize> JointEntropy for KozachenkoLeonenkoEntropy<K> {
     }
 }
 
-fn kl_unit_ball_volume<const K: usize>(use_chebyshev: bool) -> f64 {
-    if use_chebyshev {
-        unit_ball_volume_chebyshev_with_radius(K, 0.5)
-    } else {
-        unit_ball_volume_with_radius(K, 2.0, 0.5)
-    }
+fn kl_unit_ball_volume<const K: usize>(metric: MinkowskiP) -> f64 {
+    unit_ball_volume_with_radius(K, metric.p(), 0.5)
 }
 
 impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
@@ -164,7 +161,6 @@ impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
             return f64::NAN;
         }
 
-        let v_m = kl_unit_ball_volume::<K>(self.use_chebyshev);
         let mut psi_k = digamma(self.k as f64);
         if self.ksg_type == KsgType::Type2 {
             psi_k -= 1.0 / (self.k as f64);
@@ -179,21 +175,14 @@ impl<const K: usize> CrossEntropy for KozachenkoLeonenkoEntropy<K> {
         }
 
         let allow_gpu = !self.force_cpu && !other.force_cpu;
-        let (_v_m, rho_k, _n_p, dimension) = if self.use_chebyshev {
-            super::utils::calculate_common_entropy_components_at_chebyshev_kl_dataset::<K>(
+        let (v_m, rho_k, _n_q, dimension) =
+            super::utils::calculate_common_entropy_components_at_kl_dataset_with_metric::<K>(
                 &other.nd,
                 self.k,
                 Some(&self.nd),
+                self.metric,
                 allow_gpu,
-            )
-        } else {
-            super::utils::calculate_common_entropy_components_at_kl_dataset::<K>(
-                &other.nd,
-                self.k,
-                Some(&self.nd),
-                allow_gpu,
-            )
-        };
+            );
 
         // Sum `log(2 * rho)` only over positive distances, then divide by the
         // query cloud size N = len(P), not by the reference size M. Zero
@@ -264,7 +253,7 @@ impl<const K: usize> KozachenkoLeonenkoEntropy<K> {
             ksg_type: KsgType::Type1,
             base: std::f64::consts::E,
             noise_level,
-            use_chebyshev: true,
+            metric: MinkowskiP::INF,
             force_cpu: false,
         }
     }
@@ -280,9 +269,40 @@ impl<const K: usize> KozachenkoLeonenkoEntropy<K> {
         self
     }
 
-    pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-        self.use_chebyshev = use_chebyshev;
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
         self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 
     /// Construct from 1D data (convenience)
@@ -331,7 +351,7 @@ impl<const K: usize> GlobalValue for KozachenkoLeonenkoEntropy<K> {
             return f64::INFINITY / ln_base;
         }
 
-        let c_d = kl_unit_ball_volume::<K>(self.use_chebyshev);
+        let c_d = kl_unit_ball_volume::<K>(self.metric);
         let mut psi_k = digamma(self.k as f64);
         if self.ksg_type == KsgType::Type2 {
             psi_k -= 1.0 / (self.k as f64);
@@ -342,7 +362,7 @@ impl<const K: usize> GlobalValue for KozachenkoLeonenkoEntropy<K> {
             &self.nd,
             self.k,
             None,
-            self.use_chebyshev,
+            self.metric,
             !self.force_cpu,
         );
         // Python maps zero-distance (NaN-transformed) local terms to 0.0 and
@@ -369,7 +389,7 @@ impl<const K: usize> LocalValues for KozachenkoLeonenkoEntropy<K> {
         }
 
         let n_f = n_samples as f64;
-        let c_d = kl_unit_ball_volume::<K>(self.use_chebyshev);
+        let c_d = kl_unit_ball_volume::<K>(self.metric);
         let mut psi_k = digamma(self.k as f64);
         if self.ksg_type == KsgType::Type2 {
             psi_k -= 1.0 / (self.k as f64);
@@ -380,7 +400,7 @@ impl<const K: usize> LocalValues for KozachenkoLeonenkoEntropy<K> {
             &self.nd,
             self.k,
             None,
-            self.use_chebyshev,
+            self.metric,
             !self.force_cpu,
         );
         let mut out = Array1::<f64>::zeros(n_samples);
@@ -416,7 +436,7 @@ macro_rules! impl_kl_mi {
             pub data: Vec<Array2<f64>>,
             pub base: f64,
             pub noise_level: f64,
-            pub use_chebyshev: bool,
+            pub metric: MinkowskiP,
         }
 
         impl<const D_JOINT: usize, $(const $d_param: usize),*> $name<D_JOINT, $($d_param),*> {
@@ -429,7 +449,7 @@ macro_rules! impl_kl_mi {
                     data: noisy_data,
                     base: std::f64::consts::E,
                     noise_level,
-                    use_chebyshev: true,
+                    metric: MinkowskiP::INF,
                 }
             }
 
@@ -443,9 +463,40 @@ macro_rules! impl_kl_mi {
                 self
             }
 
-            pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-                self.use_chebyshev = use_chebyshev;
+            /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+            ///
+            /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+            /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+            /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+            ///
+            /// # Panics
+            /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+            pub fn with_minkowski_p(self, p: f64) -> Self {
+                self.with_metric(MinkowskiP::new(p))
+            }
+
+            /// Select a validated metric, canonicalized before use.
+            ///
+            /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+            pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+                self.metric = metric.canonicalize();
                 self
+            }
+
+            /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+            ///
+            /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+            pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+                self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+            }
+
+            /// Legacy read-only compatibility accessor: whether the selected metric is
+            /// Chebyshev (`p = +inf`).
+            ///
+            /// Derived from the authoritative [`Self::metric`]; use
+            /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+            pub fn use_chebyshev(&self) -> bool {
+                self.metric.is_chebyshev()
             }
         }
 
@@ -455,7 +506,7 @@ macro_rules! impl_kl_mi {
                 $(
                     let m_est = KozachenkoLeonenkoEntropy::<$d_param>::new(self.data[$d_idx].clone(), self.k, 0.0)
                         .with_type(self.ksg_type)
-                        .with_chebyshev(self.use_chebyshev)
+                        .with_metric(self.metric)
                         .with_base(self.base);
                     marginal_sum += m_est.global_value();
                 )*
@@ -466,7 +517,7 @@ macro_rules! impl_kl_mi {
                 ).unwrap();
                 let joint_est = KozachenkoLeonenkoEntropy::<D_JOINT>::new(joint_data, self.k, 0.0)
                     .with_type(self.ksg_type)
-                    .with_chebyshev(self.use_chebyshev)
+                    .with_metric(self.metric)
                     .with_base(self.base);
 
                 marginal_sum - joint_est.global_value()
@@ -530,7 +581,7 @@ pub struct KozachenkoLeonenkoConditionalMutualInformation<
     pub cond: Array2<f64>,
     pub base: f64,
     pub noise_level: f64,
-    pub use_chebyshev: bool,
+    pub metric: MinkowskiP,
 }
 
 impl<
@@ -556,7 +607,7 @@ impl<
             cond: noisy_cond,
             base: std::f64::consts::E,
             noise_level,
-            use_chebyshev: true,
+            metric: MinkowskiP::INF,
         }
     }
 
@@ -570,9 +621,40 @@ impl<
         self
     }
 
-    pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-        self.use_chebyshev = use_chebyshev;
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
         self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 }
 
@@ -597,22 +679,22 @@ impl<
 
         let h_xz = KozachenkoLeonenkoEntropy::<D1Z>::new(xz, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yz = KozachenkoLeonenkoEntropy::<D2Z>::new(yz, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_xyz = KozachenkoLeonenkoEntropy::<D_JOINT>::new(xyz, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_z = KozachenkoLeonenkoEntropy::<DZ>::new(self.cond.clone(), self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
 
@@ -673,7 +755,7 @@ pub struct KozachenkoLeonenkoTransferEntropy<
     pub dest: Array2<f64>,
     pub base: f64,
     pub noise_level: f64,
-    pub use_chebyshev: bool,
+    pub metric: MinkowskiP,
 }
 
 impl<
@@ -707,7 +789,7 @@ impl<
             dest: dest.clone(),
             base: std::f64::consts::E,
             noise_level,
-            use_chebyshev: true,
+            metric: MinkowskiP::INF,
         }
     }
 
@@ -721,9 +803,40 @@ impl<
         self
     }
 
-    pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-        self.use_chebyshev = use_chebyshev;
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
         self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 }
 
@@ -774,22 +887,22 @@ impl<
 
         let h_xpyp = KozachenkoLeonenkoEntropy::<D_XP_YP>::new(xpyp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yfyp = KozachenkoLeonenkoEntropy::<D_YF_YP>::new(yfyp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_xpyfyp = KozachenkoLeonenkoEntropy::<D_JOINT>::new(xpyfyp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yp = KozachenkoLeonenkoEntropy::<D_YP>::new(yp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
 
@@ -879,7 +992,7 @@ pub struct KozachenkoLeonenkoConditionalTransferEntropy<
     pub cond: Array2<f64>,
     pub base: f64,
     pub noise_level: f64,
-    pub use_chebyshev: bool,
+    pub metric: MinkowskiP,
 }
 
 impl<
@@ -924,7 +1037,7 @@ impl<
             cond: cond.clone(),
             base: std::f64::consts::E,
             noise_level,
-            use_chebyshev: true,
+            metric: MinkowskiP::INF,
         }
     }
 
@@ -938,9 +1051,40 @@ impl<
         self
     }
 
-    pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-        self.use_chebyshev = use_chebyshev;
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
         self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 }
 
@@ -999,22 +1143,22 @@ impl<
 
         let h_xpypzp = KozachenkoLeonenkoEntropy::<D_XP_YP_ZP>::new(xpypzp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yfypzp = KozachenkoLeonenkoEntropy::<D_YF_YP_ZP>::new(yfypzp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_xpyfypzp = KozachenkoLeonenkoEntropy::<D_JOINT>::new(xpyfypzp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_ypzp = KozachenkoLeonenkoEntropy::<D_YP_ZP>::new(ypzp, self.k, 0.0)
             .with_type(self.ksg_type)
-            .with_chebyshev(self.use_chebyshev)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
 
