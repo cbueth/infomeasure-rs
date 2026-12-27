@@ -45,6 +45,7 @@ use ndarray::{Array1, Array2, Axis, concatenate};
 
 use super::utils::{add_noise, unit_ball_volume};
 use crate::estimators::approaches::common_nd::dataset::NdDataset;
+use crate::estimators::approaches::common_nd::metric::MinkowskiP;
 use crate::estimators::traits::{
     ConditionalMutualInformationEstimator, ConditionalTransferEntropyEstimator, CrossEntropy,
     GlobalValue, JointEntropy, LocalValues, MutualInformationEstimator, OptionalLocalValues,
@@ -75,6 +76,7 @@ pub struct TsallisEntropy<const K: usize> {
     pub q: f64,
     pub base: f64,
     pub noise_level: f64,
+    pub metric: MinkowskiP,
     /// Bypass the (opt-in) GPU kNN tier for this estimator.
     pub force_cpu: bool,
 }
@@ -111,10 +113,11 @@ impl<const K: usize> CrossEntropy for TsallisEntropy<K> {
         use statrs::function::gamma::digamma;
         // H_q(P||Q) evaluated by taking points from self (P) and k-neighbors in other (Q)
         let (v_m, rho_k, n_ref, dimension) =
-            super::utils::calculate_common_entropy_components_at_dataset::<K>(
+            super::utils::calculate_common_entropy_components_at_dataset_with_metric::<K>(
                 &other.nd,
                 self.k,
                 Some(&self.nd),
+                self.metric,
                 !self.force_cpu && !other.force_cpu,
             );
 
@@ -185,6 +188,7 @@ impl<const K: usize> TsallisEntropy<K> {
             q,
             base: std::f64::consts::E,
             noise_level,
+            metric: MinkowskiP::TWO,
             force_cpu: false,
         }
     }
@@ -252,6 +256,42 @@ impl<const K: usize> TsallisEntropy<K> {
         Self::new(data, k, q, noise_level)
     }
 
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
+        self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
+    }
+
     /// Set logarithm base (default e)
     pub fn with_base(mut self, base: f64) -> Self {
         self.base = base;
@@ -266,7 +306,7 @@ impl<const K: usize> GlobalValue for TsallisEntropy<K> {
             return 0.0;
         }
 
-        let v_m = unit_ball_volume(K, 2.0);
+        let v_m = unit_ball_volume(K, self.metric.p());
 
         // Effective sample count when self is excluded in neighbor queries
         let n_eff = (self.nd.n as f64) - 1.0;
@@ -286,7 +326,7 @@ impl<const K: usize> GlobalValue for TsallisEntropy<K> {
                 &self.nd,
                 self.k,
                 None,
-                false,
+                self.metric,
                 !self.force_cpu,
             );
             for r in radii {
@@ -313,8 +353,13 @@ impl<const K: usize> GlobalValue for TsallisEntropy<K> {
         let c_k = (gamma(self.k as f64) / gamma(self.k as f64 + 1.0 - q)).powf(1.0 / (1.0 - q));
         let prefactor = (n_eff * c_k * v_m).powf(1.0 - q);
         let mut sum_term = 0.0_f64;
-        let radii =
-            super::utils::knn_radii_at_dataset::<K>(&self.nd, self.k, None, false, !self.force_cpu);
+        let radii = super::utils::knn_radii_at_dataset::<K>(
+            &self.nd,
+            self.k,
+            None,
+            self.metric,
+            !self.force_cpu,
+        );
         for r in radii {
             if r > 0.0 {
                 sum_term += r.powi(K as i32).powf(1.0 - q);
@@ -357,6 +402,7 @@ macro_rules! impl_tsallis_mi {
             pub data: Vec<Array2<f64>>,
             pub base: f64,
             pub noise_level: f64,
+            pub metric: MinkowskiP,
         }
 
         impl<const D_JOINT: usize, $(const $d_param: usize),*> $name<D_JOINT, $($d_param),*> {
@@ -369,7 +415,44 @@ macro_rules! impl_tsallis_mi {
                     data: noisy_data,
                     base: std::f64::consts::E,
                     noise_level,
+                    metric: MinkowskiP::TWO,
                 }
+            }
+
+            /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+            ///
+            /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+            /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+            /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+            ///
+            /// # Panics
+            /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+            pub fn with_minkowski_p(self, p: f64) -> Self {
+                self.with_metric(MinkowskiP::new(p))
+            }
+
+            /// Select a validated metric, canonicalized before use.
+            ///
+            /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+            pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+                self.metric = metric.canonicalize();
+                self
+            }
+
+            /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+            ///
+            /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+            pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+                self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+            }
+
+            /// Legacy read-only compatibility accessor: whether the selected metric is
+            /// Chebyshev (`p = +inf`).
+            ///
+            /// Derived from the authoritative [`Self::metric`]; use
+            /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+            pub fn use_chebyshev(&self) -> bool {
+                self.metric.is_chebyshev()
             }
 
             pub fn with_base(mut self, base: f64) -> Self {
@@ -383,6 +466,7 @@ macro_rules! impl_tsallis_mi {
                 let mut marginal_sum = 0.0;
                 $(
                     let m_est = TsallisEntropy::<$d_param>::new(self.data[$d_idx].clone(), self.k, self.q, 0.0)
+                        .with_metric(self.metric)
                         .with_base(self.base);
                     marginal_sum += m_est.global_value();
                 )*
@@ -392,6 +476,7 @@ macro_rules! impl_tsallis_mi {
                     &self.data.iter().map(|d| d.view()).collect::<Vec<_>>()
                 ).unwrap();
                 let joint_est = TsallisEntropy::<D_JOINT>::new(joint_data, self.k, self.q, 0.0)
+                    .with_metric(self.metric)
                     .with_base(self.base);
 
                 marginal_sum - joint_est.global_value()
@@ -445,6 +530,7 @@ pub struct TsallisConditionalMutualInformation<
     pub cond: Array2<f64>,
     pub base: f64,
     pub noise_level: f64,
+    pub metric: MinkowskiP,
 }
 
 impl<
@@ -476,7 +562,44 @@ impl<
             cond: noisy_cond,
             base: std::f64::consts::E,
             noise_level,
+            metric: MinkowskiP::TWO,
         }
+    }
+
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
+        self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 
     pub fn with_base(mut self, base: f64) -> Self {
@@ -505,15 +628,19 @@ impl<
         .unwrap();
 
         let h_xz = TsallisEntropy::<D1Z>::new(xz, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yz = TsallisEntropy::<D2Z>::new(yz, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_xyz = TsallisEntropy::<D_JOINT>::new(xyz, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_z = TsallisEntropy::<DZ>::new(self.cond.clone(), self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
 
@@ -573,6 +700,7 @@ pub struct TsallisTransferEntropy<
     pub dest: Array2<f64>,
     pub base: f64,
     pub noise_level: f64,
+    pub metric: MinkowskiP,
 }
 
 impl<
@@ -612,7 +740,44 @@ impl<
             dest: dest.clone(),
             base: std::f64::consts::E,
             noise_level,
+            metric: MinkowskiP::TWO,
         }
+    }
+
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
+        self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 
     pub fn with_base(mut self, base: f64) -> Self {
@@ -667,15 +832,19 @@ impl<
         let xpyfyp = concatenate(Axis(1), &[xp.view(), yf.view(), yp.view()]).unwrap();
 
         let h_xpyp = TsallisEntropy::<D_XP_YP>::new(xpyp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yfyp = TsallisEntropy::<D_YF_YP>::new(yfyp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_xpyfyp = TsallisEntropy::<D_JOINT>::new(xpyfyp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yp = TsallisEntropy::<D_YP>::new(yp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
 
@@ -765,6 +934,7 @@ pub struct TsallisConditionalTransferEntropy<
     pub cond: Array2<f64>,
     pub base: f64,
     pub noise_level: f64,
+    pub metric: MinkowskiP,
 }
 
 impl<
@@ -810,7 +980,44 @@ impl<
             cond: cond.clone(),
             base: std::f64::consts::E,
             noise_level,
+            metric: MinkowskiP::TWO,
         }
+    }
+
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
+        self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 
     pub fn with_base(mut self, base: f64) -> Self {
@@ -873,15 +1080,19 @@ impl<
         let ypzp = concatenate(Axis(1), &[yp.view(), zp.view()]).unwrap();
 
         let h_xpyfzp = TsallisEntropy::<D_XP_YP_ZP>::new(xpyfzp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_yfypzp = TsallisEntropy::<D_YF_YP_ZP>::new(yfypzp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_xpyfypzp = TsallisEntropy::<D_JOINT>::new(xpyfypzp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
         let h_ypzp = TsallisEntropy::<D_YP_ZP>::new(ypzp, self.k, self.q, 0.0)
+            .with_metric(self.metric)
             .with_base(self.base)
             .global_value();
 

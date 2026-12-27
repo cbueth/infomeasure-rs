@@ -60,14 +60,13 @@
 //! - [Kraskov et al., 2004](crate::guide::references#ksg2004)
 //! - [Frenzel & Pompe, 2007](crate::guide::references#frenzel2007)
 
-use kiddo::{Chebyshev, SquaredEuclidean};
 use ndarray::{Array1, Array2, Axis, concatenate};
 use statrs::function::gamma::digamma;
 
 pub use super::utils::KsgType;
 use super::utils::add_noise;
-use crate::estimators::approaches::common_nd::KdTreeExpfam;
 use crate::estimators::approaches::common_nd::dataset::NdDataset;
+use crate::estimators::approaches::common_nd::metric::{MinkowskiP, MinkowskiPKind};
 #[cfg(feature = "parallel")]
 use crate::estimators::parallel::{PARALLEL_MIN_QUERIES, chunked_map};
 use crate::estimators::traits::{
@@ -84,7 +83,9 @@ use crate::estimators::utils::te_slicing::{cte_observations_const, te_observatio
 /// Reference ball counter kept as the test oracle for [`SortedSpace`]:
 /// production paths all go through the sorted-window scan.
 #[cfg(test)]
-use kiddo::{Donnelly, QueryScratch};
+use crate::estimators::approaches::common_nd::KdTreeExpfam;
+#[cfg(test)]
+use kiddo::{Chebyshev, Donnelly, QueryScratch, SquaredEuclidean};
 
 #[cfg(test)]
 fn count_neighbors_within<const K: usize>(
@@ -147,7 +148,7 @@ macro_rules! impl_ksg_mi {
             pub data: Vec<Array2<f64>>,
             pub base: f64,
             pub noise_level: f64,
-            pub use_chebyshev: bool,
+            pub metric: MinkowskiP,
         }
 
         impl<const D_JOINT: usize, $(const $d_param: usize),*> $name<D_JOINT, $($d_param),*> {
@@ -160,7 +161,7 @@ macro_rules! impl_ksg_mi {
                     data: noisy_data,
                     base: std::f64::consts::E,
                     noise_level,
-                    use_chebyshev: true, // Chebyshev is standard for KSG
+                    metric: MinkowskiP::INF, // Chebyshev is standard for KSG
                 }
             }
 
@@ -174,9 +175,40 @@ macro_rules! impl_ksg_mi {
                 self
             }
 
-            pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-                self.use_chebyshev = use_chebyshev;
+            /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+            ///
+            /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+            /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+            /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+            ///
+            /// # Panics
+            /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+            pub fn with_minkowski_p(self, p: f64) -> Self {
+                self.with_metric(MinkowskiP::new(p))
+            }
+
+            /// Select a validated metric, canonicalized before use.
+            ///
+            /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+            pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+                self.metric = metric.canonicalize();
                 self
+            }
+
+            /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+            ///
+            /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+            pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+                self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+            }
+
+            /// Legacy read-only compatibility accessor: whether the selected metric is
+            /// Chebyshev (`p = +inf`).
+            ///
+            /// Derived from the authoritative [`Self::metric`]; use
+            /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+            pub fn use_chebyshev(&self) -> bool {
+                self.metric.is_chebyshev()
             }
 
             fn compute_local_mi(&self) -> Array1<f64>
@@ -189,80 +221,18 @@ macro_rules! impl_ksg_mi {
 
                 // 1. Find k-th neighbor distance in joint space
                 let joint_points = NdDataset::<D_JOINT>::points_as_vec(joint_data);
-                let joint_tree = KdTreeExpfam::<D_JOINT>::new_from_slice(&joint_points).unwrap();
-
-                let max_qty = std::num::NonZeroUsize::new(self.k + 1).unwrap();
-                #[cfg_attr(not(feature = "parallel"), allow(unused_labels))]
-                let epsilons: Vec<f64> = 'eps: {
-                    // Independent queries: above the threshold they are split
-                    // across rayon workers (feature `parallel`); otherwise the
-                    // inline loop runs unchanged, bit-for-bit.
-                    #[cfg(feature = "parallel")]
-                    if n_samples >= PARALLEL_MIN_QUERIES && rayon::current_num_threads() > 1 {
-                        break 'eps if self.use_chebyshev {
-                            chunked_map(
-                                n_samples,
-                                || joint_tree.create_scratch::<Chebyshev<f64>>(),
-                                |scratch, i| {
-                                    joint_tree
-                                        .query(&joint_points[i])
-                                        .nearest_n::<Chebyshev<f64>>(max_qty)
-                                        .with_scratch(scratch)
-                                        .execute()[self.k]
-                                        .distance
-                                },
-                            )
-                        } else {
-                            chunked_map(
-                                n_samples,
-                                || joint_tree.create_scratch::<SquaredEuclidean<f64>>(),
-                                |scratch, i| {
-                                    joint_tree
-                                        .query(&joint_points[i])
-                                        .nearest_n::<SquaredEuclidean<f64>>(max_qty)
-                                        .with_scratch(scratch)
-                                        .execute()[self.k]
-                                        .distance
-                                        .sqrt()
-                                },
-                            )
-                        };
-                    }
-                    let mut epsilons = Vec::with_capacity(n_samples);
-                    if self.use_chebyshev {
-                        let mut scratch = joint_tree.create_scratch::<Chebyshev<f64>>();
-                        for i in 0..n_samples {
-                            let p = &joint_points[i];
-                            let neighbors = joint_tree
-                                .query(p)
-                                .nearest_n::<Chebyshev<f64>>(max_qty)
-                                .with_scratch(&mut scratch)
-                                .execute();
-                            let dist = neighbors[self.k].distance;
-                            epsilons.push(dist);
-                        }
-                    } else {
-                        let mut scratch = joint_tree.create_scratch::<SquaredEuclidean<f64>>();
-                        for i in 0..n_samples {
-                            let p = &joint_points[i];
-                            let neighbors = joint_tree
-                                .query(p)
-                                .nearest_n::<SquaredEuclidean<f64>>(max_qty)
-                                .with_scratch(&mut scratch)
-                                .execute();
-                            let dist = neighbors[self.k].distance;
-                            epsilons.push(dist.sqrt());
-                        }
-                    }
-                    epsilons
-                };
+                let epsilons: Vec<f64> = super::utils::kth_neighbor_radii_points::<D_JOINT>(
+                    &joint_points,
+                    self.k,
+                    self.metric,
+                );
 
                 // 2. Count neighbours in marginal spaces within epsilon
                 let mut marginal_counts = Vec::new();
                 $(
                     let m_data = self.data[$d_idx].view();
                     let m_points = NdDataset::<$d_param>::points_as_vec(m_data.to_owned());
-                    let m_sorted = SortedSpace::new(m_points.clone());
+                    let m_sorted = SortedSpace::new(m_points.clone(), self.metric);
 
                     #[cfg_attr(not(feature = "parallel"), allow(unused_labels))]
 
@@ -276,12 +246,12 @@ macro_rules! impl_ksg_mi {
                                 let eps = epsilons[i];
                                 let count = if self.ksg_type == KsgType::Type1 {
                                     if eps > 0.0 {
-                                        m_sorted.count_within(p, eps, self.use_chebyshev, true) - 1
+                                        m_sorted.count_within(p, eps, true) - 1
                                     } else {
                                         0
                                     }
                                 } else {
-                                    m_sorted.count_within(p, eps, self.use_chebyshev, false)
+                                    m_sorted.count_within(p, eps, false)
                                 };
                                 count as f64
                             });
@@ -295,7 +265,7 @@ macro_rules! impl_ksg_mi {
                                 // Type 1 uses strict inequality: dist < eps
                                 // Python uses: query_ball_point(r=nextafter(eps, -inf)) - (eps > 0 ? 1 : 0)
                                 if eps > 0.0 {
-                                    let raw = m_sorted.count_within(p, eps, self.use_chebyshev, true);
+                                    let raw = m_sorted.count_within(p, eps, true);
                                     // Subtract 1 to exclude the point itself (same as Python)
                                     raw - 1
                                 } else {
@@ -303,7 +273,7 @@ macro_rules! impl_ksg_mi {
                                 }
                             } else {
                                 // Type 2 uses inclusive inequality: dist <= eps
-                                m_sorted.count_within(p, eps, self.use_chebyshev, false)
+                                m_sorted.count_within(p, eps, false)
                             };
 
                             counts.push(count as f64);
@@ -401,25 +371,48 @@ fn next_up(x: f64) -> f64 {
 /// A point cloud sorted once by its first coordinate, turning ball counting
 /// into a window scan instead of a per-query kd-tree traversal.
 ///
-/// Any Chebyshev or squared-Euclidean ball of radius `eps` around a query is
-/// contained in the axis-0 slab $\left[q_0 - \varepsilon, q_0 +
-/// \varepsilon\right]$ (widened by one ulp per side), so scanning that slab
-/// and filtering with the same floating-point expressions kiddo evaluates
-/// yields identical integer counts at every dimensionality.
+/// For every Minkowski power $p \ge 1$, any $L_p$ ball of radius `eps` around a
+/// query is contained in the axis-0 slab $\left[q_0 - \varepsilon, q_0 +
+/// \varepsilon\right]$ (widened by one ulp per side), because each coordinate
+/// difference is bounded by the $L_p$ norm. Scanning that slab and filtering
+/// with metric-aware powered comparisons yields identical integer counts at
+/// every dimensionality.
 struct SortedSpace<const D: usize> {
     /// Points ascending by `[0]` (`total_cmp`; input contains no NaNs).
     points: Vec<[f64; D]>,
+    /// Canonicalized metric shared by every query on this space.
+    metric: MinkowskiP,
 }
 
 impl<const D: usize> SortedSpace<D> {
-    fn new(mut points: Vec<[f64; D]>) -> Self {
+    #[inline]
+    fn new(mut points: Vec<[f64; D]>, metric: MinkowskiP) -> Self {
         points.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        Self { points }
+        Self {
+            points,
+            metric: metric.canonicalize(),
+        }
     }
 
-    /// Raw neighbour count within `eps` of `query`, self included, matching
-    /// [`count_neighbors_within`] bit-for-bit for both metrics and both
-    /// boundary modes.
+    /// 1D fast path: every Lp norm is `|p - q|`, so the count is a pair of
+    /// exact binary searches instead of a slab scan. The predicates use the
+    /// same rounded subtraction as the value filter, so the classification
+    /// is identical. Measured ~3-5x faster than the scan on KSG marginals.
+    #[inline]
+    fn count_within_1d(&self, q0: f64, eps: f64, exclusive: bool) -> usize {
+        if exclusive {
+            let left = self.points.partition_point(|p| q0 - p[0] >= eps);
+            let right = left + self.points[left..].partition_point(|p| p[0] - q0 < eps);
+            right - left
+        } else {
+            let left = self.points.partition_point(|p| q0 - p[0] > eps);
+            let right = left + self.points[left..].partition_point(|p| p[0] - q0 <= eps);
+            right - left
+        }
+    }
+
+    /// Axis-0 slab `[start, end)` containing every point within distance `eps`
+    /// on axis 0.
     ///
     /// The scan range is delimited by partitioning on the same rounded
     /// per-axis subtraction kiddo evaluates, widened by two ulps of `eps`.
@@ -427,57 +420,271 @@ impl<const D: usize> SortedSpace<D> {
     /// $\left[q_0 \pm \varepsilon\right]$ sidesteps catastrophic cancellation
     /// when $q_0 \approx \mp\varepsilon$, where a naively rounded sum would
     /// truncate the slab near zero.
-    fn count_within(
-        &self,
-        query: &[f64; D],
-        eps: f64,
-        use_chebyshev: bool,
-        exclusive: bool,
-    ) -> usize {
-        // 1D fast path: the metric is `|p - q|` for both Chebyshev and
-        // Euclidean, so the count is a pair of exact binary searches instead of
-        // a slab scan. The predicates use the same rounded subtraction as the
-        // value filter, so the classification is identical. Measured ~3-5x
-        // faster than the scan on KSG marginals.
-        if D == 1 {
-            let q0 = query[0];
-            return if exclusive {
-                let left = self.points.partition_point(|p| q0 - p[0] >= eps);
-                let right = left + self.points[left..].partition_point(|p| p[0] - q0 < eps);
-                right - left
-            } else {
-                let left = self.points.partition_point(|p| q0 - p[0] > eps);
-                let right = left + self.points[left..].partition_point(|p| p[0] - q0 <= eps);
-                right - left
-            };
-        }
-
+    #[inline]
+    fn window(&self, query: &[f64; D], eps: f64) -> (usize, usize) {
         let slack = next_up(next_up(eps));
         let q0 = query[0];
         // Prefix predicates are monotone because rounding is monotone.
         let start = self.points.partition_point(|p| q0 - p[0] > slack);
         let end = start + self.points[start..].partition_point(|p| p[0] - q0 <= slack);
+        (start, end)
+    }
 
+    /// Chebyshev scan, keeping the exact kiddo floating-point expression.
+    /// Strict and inclusive comparisons are separate loops (selected before
+    /// scanning) so LLVM vectorises each branch-free.
+    #[inline]
+    fn count_within_chebyshev(&self, query: &[f64; D], eps: f64, exclusive: bool) -> usize {
+        if D == 1 {
+            return self.count_within_1d(query[0], eps, exclusive);
+        }
+        let (start, end) = self.window(query, eps);
+        macro_rules! scan_chebyshev {
+            ($op:tt) => {
+                self.points[start..end]
+                    .iter()
+                    .filter(|p| {
+                        let d = p
+                            .iter()
+                            .zip(query.iter())
+                            .map(|(pi, qi)| (pi - qi).abs())
+                            .fold(0.0_f64, f64::max);
+                        d $op eps
+                    })
+                    .count()
+            };
+        }
+        if exclusive {
+            scan_chebyshev!(<)
+        } else {
+            scan_chebyshev!(<=)
+        }
+    }
+
+    /// Squared-Euclidean scan.
+    #[inline]
+    fn count_within_euclidean(&self, query: &[f64; D], eps: f64, exclusive: bool) -> usize {
+        if D == 1 {
+            return self.count_within_1d(query[0], eps, exclusive);
+        }
+        if exclusive && eps <= 0.0 {
+            return 0;
+        }
+        // Strict Type-I counting mirrors Python's
+        // `query_ball_point(r=nextafter(eps, -inf))`: inclusive in the
+        // powered radius at one step below `eps`.
+        let radius = if exclusive && eps.is_finite() {
+            eps.next_down()
+        } else {
+            eps
+        };
+        let e2 = radius * radius;
+        let (start, end) = self.window(query, eps);
         self.points[start..end]
             .iter()
             .filter(|p| {
-                if use_chebyshev {
-                    let d = p
-                        .iter()
-                        .zip(query.iter())
-                        .map(|(pi, qi)| (pi - qi).abs())
-                        .fold(0.0_f64, f64::max);
-                    if exclusive { d < eps } else { d <= eps }
-                } else {
-                    let mut d2 = 0.0;
-                    for (pi, qi) in p.iter().zip(query.iter()) {
-                        d2 += (pi - qi) * (pi - qi);
-                    }
-                    let e2 = eps * eps;
-                    if exclusive { d2 < e2 } else { d2 <= e2 }
+                let mut d2 = 0.0;
+                for (pi, qi) in p.iter().zip(query.iter()) {
+                    d2 += (pi - qi) * (pi - qi);
                 }
+                d2 <= e2
             })
             .count()
+    }
+
+    /// General powered-distance scan (`p = 1`, `3`, or arbitrary finite `p`).
+    #[inline]
+    fn count_within_general(&self, query: &[f64; D], eps: f64, exclusive: bool) -> usize {
+        if D == 1 {
+            return self.count_within_1d(query[0], eps, exclusive);
+        }
+        if exclusive && eps <= 0.0 {
+            return 0;
+        }
+        let radius = if exclusive && eps.is_finite() {
+            eps.next_down()
+        } else {
+            eps
+        };
+        let powered_eps = self.metric.powered_radius(radius);
+        let (start, end) = self.window(query, eps);
+        self.points[start..end]
+            .iter()
+            .filter(|p| self.metric.powered_distance(p, query) <= powered_eps)
+            .count()
+    }
+
+    /// Raw neighbour count within `eps` of `query`, self included, matching
+    /// Python's KSG `query_ball_point` convention for every $p \ge 1$ and both
+    /// boundary modes (the test-only [`count_neighbors_within`] reference covers
+    /// the specialized Chebyshev/Euclidean cases).
+    fn count_within(&self, query: &[f64; D], eps: f64, exclusive: bool) -> usize {
+        if D == 1 {
+            return self.count_within_1d(query[0], eps, exclusive);
+        }
+        match self.metric.kind() {
+            MinkowskiPKind::Inf => self.count_within_chebyshev(query, eps, exclusive),
+            MinkowskiPKind::Two => self.count_within_euclidean(query, eps, exclusive),
+            _ => self.count_within_general(query, eps, exclusive),
+        }
+    }
+}
+
+/// Compile-time metric scan selected once per estimator, keeping the hot
+/// query loops free of per-query metric-kind dispatch.
+trait MetricScan {
+    fn count_within<const D: usize>(
+        space: &SortedSpace<D>,
+        query: &[f64; D],
+        eps: f64,
+        exclusive: bool,
+    ) -> usize;
+}
+
+struct ChebyshevScan;
+struct EuclideanScan;
+struct GeneralScan;
+
+impl MetricScan for ChebyshevScan {
+    #[inline]
+    fn count_within<const D: usize>(
+        space: &SortedSpace<D>,
+        query: &[f64; D],
+        eps: f64,
+        exclusive: bool,
+    ) -> usize {
+        space.count_within_chebyshev(query, eps, exclusive)
+    }
+}
+
+impl MetricScan for EuclideanScan {
+    #[inline]
+    fn count_within<const D: usize>(
+        space: &SortedSpace<D>,
+        query: &[f64; D],
+        eps: f64,
+        exclusive: bool,
+    ) -> usize {
+        space.count_within_euclidean(query, eps, exclusive)
+    }
+}
+
+impl MetricScan for GeneralScan {
+    #[inline]
+    fn count_within<const D: usize>(
+        space: &SortedSpace<D>,
+        query: &[f64; D],
+        eps: f64,
+        exclusive: bool,
+    ) -> usize {
+        space.count_within_general(query, eps, exclusive)
+    }
+}
+
+/// Per-sample local CMI values for a space scan selected once by the caller.
+///
+/// `S` monomorphises the metric-specific neighbour counting so the sample loop
+/// pays no per-query metric-kind dispatch.
+#[allow(clippy::too_many_arguments)]
+fn local_cmi_values<const D1C: usize, const D2C: usize, const DC: usize, S: MetricScan>(
+    n_samples: usize,
+    k: usize,
+    ksg_type: KsgType,
+    base: f64,
+    epsilons: &[f64],
+    xz_sorted: &SortedSpace<D1C>,
+    xz_points: &[[f64; D1C]],
+    yz_sorted: &SortedSpace<D2C>,
+    yz_points: &[[f64; D2C]],
+    z_sorted: &SortedSpace<DC>,
+    z_points: &[[f64; DC]],
+) -> Array1<f64> {
+    let ln_base = base.ln();
+    let digamma_k = digamma(k as f64);
+    let inv_ln_base = 1.0 / ln_base;
+    let inv_k = 1.0 / (k as f64);
+
+    #[cfg_attr(not(feature = "parallel"), allow(unused_labels))]
+    'cmi: {
+        #[cfg(feature = "parallel")]
+        if n_samples >= PARALLEL_MIN_QUERIES && rayon::current_num_threads() > 1 {
+            break 'cmi Array1::from(chunked_map(
+                n_samples,
+                || (),
+                |_, i| {
+                    let eps = epsilons[i];
+                    let (cxz, cyz, cz) = if ksg_type == KsgType::Type1 {
+                        if eps > 0.0 {
+                            (
+                                S::count_within(xz_sorted, &xz_points[i], eps, true) as i32 - 1,
+                                S::count_within(yz_sorted, &yz_points[i], eps, true) as i32 - 1,
+                                S::count_within(z_sorted, &z_points[i], eps, true) as i32 - 1,
+                            )
+                        } else {
+                            (0, 0, 0)
+                        }
+                    } else {
+                        (
+                            S::count_within(xz_sorted, &xz_points[i], eps, false) as i32,
+                            S::count_within(yz_sorted, &yz_points[i], eps, false) as i32,
+                            S::count_within(z_sorted, &z_points[i], eps, false) as i32,
+                        )
+                    };
+                    if ksg_type == KsgType::Type1 {
+                        (digamma_k + digamma(cz as f64 + 1.0)
+                            - digamma(cxz as f64 + 1.0)
+                            - digamma(cyz as f64 + 1.0))
+                            * inv_ln_base
+                    } else {
+                        (digamma_k - inv_k + digamma(cz as f64)
+                            - digamma(cxz as f64)
+                            - digamma(cyz as f64))
+                            * inv_ln_base
+                    }
+                },
+            ));
+        }
+        let mut local_cmi = Array1::zeros(n_samples);
+        for i in 0..n_samples {
+            let eps = epsilons[i];
+
+            let (count_xz, count_yz, count_z) = if ksg_type == KsgType::Type1 {
+                // Algorithm 1 uses strict inequality (dist < eps)
+                // Python: query_ball_point(r=nextafter(eps, -inf)) - (eps > 0 ? 1 : 0)
+                if eps > 0.0 {
+                    let raw_xz = S::count_within(xz_sorted, &xz_points[i], eps, true);
+                    let raw_yz = S::count_within(yz_sorted, &yz_points[i], eps, true);
+                    let raw_z = S::count_within(z_sorted, &z_points[i], eps, true);
+                    (raw_xz as i32 - 1, raw_yz as i32 - 1, raw_z as i32 - 1)
+                } else {
+                    (0, 0, 0)
+                }
+            } else {
+                // Algorithm 2 uses inclusive inequality (distance <= eps).
+                // Python: query_ball_point(..., r=eps, p=inf, ...)
+                let raw_xz = S::count_within(xz_sorted, &xz_points[i], eps, false);
+                let raw_yz = S::count_within(yz_sorted, &yz_points[i], eps, false);
+                let raw_z = S::count_within(z_sorted, &z_points[i], eps, false);
+                (raw_xz as i32, raw_yz as i32, raw_z as i32)
+            };
+
+            let (cxz, cyz, cz) = (count_xz, count_yz, count_z);
+
+            if ksg_type == KsgType::Type1 {
+                // local_cmi = digamma(k) + [digamma(cz + 1) - sum(digamma(c + 1) for c in counts)]
+                local_cmi[i] = (digamma_k + digamma(cz as f64 + 1.0)
+                    - digamma(cxz as f64 + 1.0)
+                    - digamma(cyz as f64 + 1.0))
+                    * inv_ln_base;
+            } else {
+                // local_cmi = digamma(k) - 1.0/k + [digamma(cz) - sum(digamma(c) for c in counts)]
+                local_cmi[i] = (digamma_k - inv_k + digamma(cz as f64)
+                    - digamma(cxz as f64)
+                    - digamma(cyz as f64))
+                    * inv_ln_base;
+            }
+        }
+        local_cmi
     }
 }
 
@@ -506,7 +713,7 @@ pub struct KsgConditionalMutualInformation<
     pub cond: Array2<f64>,
     pub base: f64,
     pub noise_level: f64,
-    pub use_chebyshev: bool,
+    pub metric: MinkowskiP,
 }
 
 impl<
@@ -532,7 +739,7 @@ impl<
             cond: noisy_cond,
             base: std::f64::consts::E,
             noise_level,
-            use_chebyshev: true,
+            metric: MinkowskiP::INF,
         }
     }
 
@@ -546,13 +753,45 @@ impl<
         self
     }
 
-    pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-        self.use_chebyshev = use_chebyshev;
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        self.metric = metric.canonicalize();
         self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 
     fn compute_local_cmi(&self) -> Array1<f64> {
         let n_samples = self.data[0].nrows();
+        let metric = self.metric.canonicalize();
         // Joint: (X, Y, Z)
         let joint_all = concatenate(
             Axis(1),
@@ -561,69 +800,8 @@ impl<
         .unwrap();
 
         let joint_points = NdDataset::<D_JOINT>::points_as_vec(joint_all);
-        let joint_tree = KdTreeExpfam::<D_JOINT>::new_from_slice(&joint_points).unwrap();
-
-        let max_qty = std::num::NonZeroUsize::new(self.k + 1).unwrap();
-        #[cfg_attr(not(feature = "parallel"), allow(unused_labels))]
-        let epsilons: Vec<f64> = 'eps: {
-            // Independent queries: split across rayon workers above the
-            // threshold (feature `parallel`); otherwise the inline loop runs
-            // unchanged, bit-for-bit.
-            #[cfg(feature = "parallel")]
-            if n_samples >= PARALLEL_MIN_QUERIES && rayon::current_num_threads() > 1 {
-                break 'eps if self.use_chebyshev {
-                    chunked_map(
-                        n_samples,
-                        || joint_tree.create_scratch::<Chebyshev<f64>>(),
-                        |scratch, i| {
-                            joint_tree
-                                .query(&joint_points[i])
-                                .nearest_n::<Chebyshev<f64>>(max_qty)
-                                .with_scratch(scratch)
-                                .execute()[self.k]
-                                .distance
-                        },
-                    )
-                } else {
-                    chunked_map(
-                        n_samples,
-                        || joint_tree.create_scratch::<SquaredEuclidean<f64>>(),
-                        |scratch, i| {
-                            joint_tree
-                                .query(&joint_points[i])
-                                .nearest_n::<SquaredEuclidean<f64>>(max_qty)
-                                .with_scratch(scratch)
-                                .execute()[self.k]
-                                .distance
-                                .sqrt()
-                        },
-                    )
-                };
-            }
-            let mut epsilons = Vec::with_capacity(n_samples);
-            if self.use_chebyshev {
-                let mut scratch = joint_tree.create_scratch::<Chebyshev<f64>>();
-                for p in joint_points.iter().take(n_samples) {
-                    let neighbors = joint_tree
-                        .query(p)
-                        .nearest_n::<Chebyshev<f64>>(max_qty)
-                        .with_scratch(&mut scratch)
-                        .execute();
-                    epsilons.push(neighbors[self.k].distance);
-                }
-            } else {
-                let mut scratch = joint_tree.create_scratch::<SquaredEuclidean<f64>>();
-                for p in joint_points.iter().take(n_samples) {
-                    let neighbors = joint_tree
-                        .query(p)
-                        .nearest_n::<SquaredEuclidean<f64>>(max_qty)
-                        .with_scratch(&mut scratch)
-                        .execute();
-                    epsilons.push(neighbors[self.k].distance.sqrt());
-                }
-            }
-            epsilons
-        };
+        let epsilons: Vec<f64> =
+            super::utils::kth_neighbor_radii_points::<D_JOINT>(&joint_points, self.k, metric);
 
         // Marginal/Conditional spaces: (X, Z), (Y, Z), (Z)
         let xz = concatenate(Axis(1), &[self.data[0].view(), self.cond.view()]).unwrap();
@@ -634,132 +812,51 @@ impl<
         let yz_points = NdDataset::<D2_COND>::points_as_vec(yz);
         let z_points = NdDataset::<D_COND>::points_as_vec(z.to_owned());
 
-        let xz_sorted = SortedSpace::new(xz_points.clone());
-        let yz_sorted = SortedSpace::new(yz_points.clone());
-        let z_sorted = SortedSpace::new(z_points.clone());
+        let xz_sorted = SortedSpace::new(xz_points.clone(), metric);
+        let yz_sorted = SortedSpace::new(yz_points.clone(), metric);
+        let z_sorted = SortedSpace::new(z_points.clone(), metric);
 
-        let ln_base = self.base.ln();
-        let digamma_k = digamma(self.k as f64);
-        let inv_ln_base = 1.0 / ln_base;
-        let inv_k = 1.0 / (self.k as f64);
-
-        #[cfg_attr(not(feature = "parallel"), allow(unused_labels))]
-        let local_cmi: Array1<f64> = 'cmi: {
-            #[cfg(feature = "parallel")]
-            if n_samples >= PARALLEL_MIN_QUERIES && rayon::current_num_threads() > 1 {
-                break 'cmi Array1::from(chunked_map(
-                    n_samples,
-                    || (),
-                    |_, i| {
-                        let eps = epsilons[i];
-                        let (cxz, cyz, cz) = if self.ksg_type == KsgType::Type1 {
-                            if eps > 0.0 {
-                                (
-                                    xz_sorted.count_within(
-                                        &xz_points[i],
-                                        eps,
-                                        self.use_chebyshev,
-                                        true,
-                                    ) as i32
-                                        - 1,
-                                    yz_sorted.count_within(
-                                        &yz_points[i],
-                                        eps,
-                                        self.use_chebyshev,
-                                        true,
-                                    ) as i32
-                                        - 1,
-                                    z_sorted.count_within(
-                                        &z_points[i],
-                                        eps,
-                                        self.use_chebyshev,
-                                        true,
-                                    ) as i32
-                                        - 1,
-                                )
-                            } else {
-                                (0, 0, 0)
-                            }
-                        } else {
-                            (
-                                xz_sorted.count_within(
-                                    &xz_points[i],
-                                    eps,
-                                    self.use_chebyshev,
-                                    false,
-                                ) as i32,
-                                yz_sorted.count_within(
-                                    &yz_points[i],
-                                    eps,
-                                    self.use_chebyshev,
-                                    false,
-                                ) as i32,
-                                z_sorted.count_within(&z_points[i], eps, self.use_chebyshev, false)
-                                    as i32,
-                            )
-                        };
-                        if self.ksg_type == KsgType::Type1 {
-                            (digamma_k + digamma(cz as f64 + 1.0)
-                                - digamma(cxz as f64 + 1.0)
-                                - digamma(cyz as f64 + 1.0))
-                                * inv_ln_base
-                        } else {
-                            (digamma_k - inv_k + digamma(cz as f64)
-                                - digamma(cxz as f64)
-                                - digamma(cyz as f64))
-                                * inv_ln_base
-                        }
-                    },
-                ));
-            }
-            let mut local_cmi = Array1::zeros(n_samples);
-            for i in 0..n_samples {
-                let eps = epsilons[i];
-
-                let (count_xz, count_yz, count_z) = if self.ksg_type == KsgType::Type1 {
-                    // Algorithm 1 uses strict inequality (dist < eps)
-                    // Python: query_ball_point(r=nextafter(eps, -inf)) - (eps > 0 ? 1 : 0)
-                    if eps > 0.0 {
-                        let raw_xz =
-                            xz_sorted.count_within(&xz_points[i], eps, self.use_chebyshev, true);
-                        let raw_yz =
-                            yz_sorted.count_within(&yz_points[i], eps, self.use_chebyshev, true);
-                        let raw_z =
-                            z_sorted.count_within(&z_points[i], eps, self.use_chebyshev, true);
-                        (raw_xz as i32 - 1, raw_yz as i32 - 1, raw_z as i32 - 1)
-                    } else {
-                        (0, 0, 0)
-                    }
-                } else {
-                    // Algorithm 2 uses inclusive inequality (distance <= eps).
-                    // Python: query_ball_point(..., r=eps, p=inf, ...)
-                    let raw_xz =
-                        xz_sorted.count_within(&xz_points[i], eps, self.use_chebyshev, false);
-                    let raw_yz =
-                        yz_sorted.count_within(&yz_points[i], eps, self.use_chebyshev, false);
-                    let raw_z = z_sorted.count_within(&z_points[i], eps, self.use_chebyshev, false);
-                    (raw_xz as i32, raw_yz as i32, raw_z as i32)
-                };
-
-                let (cxz, cyz, cz) = (count_xz, count_yz, count_z);
-
-                if self.ksg_type == KsgType::Type1 {
-                    // local_cmi = digamma(k) + [digamma(cz + 1) - sum(digamma(c + 1) for c in counts)]
-                    local_cmi[i] = (digamma_k + digamma(cz as f64 + 1.0)
-                        - digamma(cxz as f64 + 1.0)
-                        - digamma(cyz as f64 + 1.0))
-                        * inv_ln_base;
-                } else {
-                    // local_cmi = digamma(k) - 1.0/k + [digamma(cz) - sum(digamma(c) for c in counts)]
-                    local_cmi[i] = (digamma_k - inv_k + digamma(cz as f64)
-                        - digamma(cxz as f64)
-                        - digamma(cyz as f64))
-                        * inv_ln_base;
-                }
-            }
-            local_cmi
-        };
-        local_cmi
+        match metric.kind() {
+            MinkowskiPKind::Inf => local_cmi_values::<D1_COND, D2_COND, D_COND, ChebyshevScan>(
+                n_samples,
+                self.k,
+                self.ksg_type,
+                self.base,
+                &epsilons,
+                &xz_sorted,
+                &xz_points,
+                &yz_sorted,
+                &yz_points,
+                &z_sorted,
+                &z_points,
+            ),
+            MinkowskiPKind::Two => local_cmi_values::<D1_COND, D2_COND, D_COND, EuclideanScan>(
+                n_samples,
+                self.k,
+                self.ksg_type,
+                self.base,
+                &epsilons,
+                &xz_sorted,
+                &xz_points,
+                &yz_sorted,
+                &yz_points,
+                &z_sorted,
+                &z_points,
+            ),
+            _ => local_cmi_values::<D1_COND, D2_COND, D_COND, GeneralScan>(
+                n_samples,
+                self.k,
+                self.ksg_type,
+                self.base,
+                &epsilons,
+                &xz_sorted,
+                &xz_points,
+                &yz_sorted,
+                &yz_points,
+                &z_sorted,
+                &z_points,
+            ),
+        }
     }
 }
 
@@ -842,6 +939,8 @@ pub struct KsgTransferEntropy<
 > {
     pub internal_cmi:
         KsgConditionalMutualInformation<D_SOURCE, D_TARGET, D_YP, D_JOINT, D_XP_YP, D_YF_YP>,
+    /// Selected Minkowski metric, mirrored in `internal_cmi`.
+    pub metric: MinkowskiP,
     /// Raw source series, retained so the estimator can be rebuilt with a
     /// resampled source (see `estimators::stats`).
     pub source: Array2<f64>,
@@ -889,6 +988,7 @@ impl<
         let cmi = KsgConditionalMutualInformation::new(&[xp, yf], &yp, k, noise_level);
         Self {
             internal_cmi: cmi,
+            metric: MinkowskiP::INF,
             source: source.clone(),
             dest: dest.clone(),
         }
@@ -904,9 +1004,42 @@ impl<
         self
     }
 
-    pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-        self.internal_cmi = self.internal_cmi.with_chebyshev(use_chebyshev);
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        let metric = metric.canonicalize();
+        self.internal_cmi = self.internal_cmi.with_metric(metric);
+        self.metric = metric;
         self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 }
 
@@ -1051,6 +1184,8 @@ pub struct KsgConditionalTransferEntropy<
         D_XP_YP_ZP,
         D_YF_YP_ZP,
     >,
+    /// Selected Minkowski metric, mirrored in `internal_cmi`.
+    pub metric: MinkowskiP,
     /// Raw source series, retained so the estimator can be rebuilt with a
     /// resampled source (see `estimators::stats`).
     pub source: Array2<f64>,
@@ -1114,6 +1249,7 @@ impl<
         let cmi = KsgConditionalMutualInformation::new(&[xp, yf], &yp_zp, k, noise_level);
         Self {
             internal_cmi: cmi,
+            metric: MinkowskiP::INF,
             source: source.clone(),
             dest: dest.clone(),
             cond: cond.clone(),
@@ -1130,9 +1266,42 @@ impl<
         self
     }
 
-    pub fn with_chebyshev(mut self, use_chebyshev: bool) -> Self {
-        self.internal_cmi = self.internal_cmi.with_chebyshev(use_chebyshev);
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// `p = 1`, `2`, `3`, and `+inf` use specialized KD-tree metrics; other
+    /// finite values use the scalar runtime KD-tree. Metrics other than `p = 2`
+    /// and `p = +inf` always run on the CPU (the dense GPU tier falls back).
+    ///
+    /// # Panics
+    /// Panics if `p` is `NaN`, less than `1`, or negative infinity.
+    pub fn with_minkowski_p(self, p: f64) -> Self {
+        self.with_metric(MinkowskiP::new(p))
+    }
+
+    /// Select a validated metric, canonicalized before use.
+    ///
+    /// Prefer [`Self::with_minkowski_p`] when starting from a numeric power.
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Self {
+        let metric = metric.canonicalize();
+        self.internal_cmi = self.internal_cmi.with_metric(metric);
+        self.metric = metric;
         self
+    }
+
+    /// Compatibility shim for the legacy Chebyshev flag (`true = inf`, `false = 2`).
+    ///
+    /// Prefer [`Self::with_minkowski_p`] for explicit metric selection.
+    pub fn with_chebyshev(self, use_chebyshev: bool) -> Self {
+        self.with_metric(MinkowskiP::from_chebyshev(use_chebyshev))
+    }
+
+    /// Legacy read-only compatibility accessor: whether the selected metric is
+    /// Chebyshev (`p = +inf`).
+    ///
+    /// Derived from the authoritative [`Self::metric`]; use
+    /// [`Self::with_chebyshev`] or [`Self::with_minkowski_p`] to change it.
+    pub fn use_chebyshev(&self) -> bool {
+        self.metric.is_chebyshev()
     }
 }
 
@@ -1271,35 +1440,40 @@ mod ksg_count_tests {
     use ndarray::array;
     use rstest::rstest;
 
-    /// Reference implementation with the same floating-point expressions the
-    /// kiddo queries evaluate: per-dimension absolute differences folded into
-    /// Chebyshev max or squared-Euclidean sum, compared against `eps`.
+    /// Independent brute-force count in powered space for the sorted-window
+    /// scan; mirrors the metric's own distance/radius helpers.
     fn brute_force_count<const D: usize>(
         points: &[[f64; D]],
         query: &[f64; D],
         eps: f64,
-        use_chebyshev: bool,
+        metric: MinkowskiP,
         exclusive: bool,
     ) -> usize {
-        points
-            .iter()
-            .filter(|p| {
-                if use_chebyshev {
+        if exclusive && eps <= 0.0 {
+            return 0;
+        }
+        if metric.is_chebyshev() {
+            return points
+                .iter()
+                .filter(|p| {
                     let d = p
                         .iter()
-                        .zip(query)
+                        .zip(query.iter())
                         .map(|(pi, qi)| (pi - qi).abs())
                         .fold(0.0_f64, f64::max);
                     if exclusive { d < eps } else { d <= eps }
-                } else {
-                    let mut d2 = 0.0;
-                    for (pi, qi) in p.iter().zip(query) {
-                        d2 += (pi - qi) * (pi - qi);
-                    }
-                    let e2 = eps * eps;
-                    if exclusive { d2 < e2 } else { d2 <= e2 }
-                }
-            })
+                })
+                .count();
+        }
+        let radius = if exclusive && eps.is_finite() {
+            eps.next_down()
+        } else {
+            eps
+        };
+        let powered_eps = metric.powered_radius(radius);
+        points
+            .iter()
+            .filter(|p| metric.powered_distance(p, query) <= powered_eps)
             .count()
     }
 
@@ -1325,31 +1499,45 @@ mod ksg_count_tests {
         let data = seeded_points(n, D, seed, duplicates);
         let points = NdDataset::<D>::points_as_vec(data);
         let tree = KdTreeExpfam::<D>::new_from_slice(&points).unwrap();
-        let sorted = SortedSpace::new(points.clone());
         let mut scratch = Default::default();
 
+        let metrics = [
+            MinkowskiP::ONE,
+            MinkowskiP::new(1.5),
+            MinkowskiP::TWO,
+            MinkowskiP::THREE,
+            MinkowskiP::INF,
+        ];
+        let sorted_spaces: Vec<_> = metrics
+            .iter()
+            .map(|&metric| (metric, SortedSpace::new(points.clone(), metric)))
+            .collect();
         for (i, q) in points.iter().enumerate() {
             let eps = 0.37 + 0.11 * i as f64;
-            for use_chebyshev in [true, false] {
+            for (metric, sorted) in &sorted_spaces {
+                let metric = *metric;
                 for exclusive in [true, false] {
-                    let want = brute_force_count(&points, q, eps, use_chebyshev, exclusive);
-                    let got_sorted = sorted.count_within(q, eps, use_chebyshev, exclusive);
-                    let got_kiddo = count_neighbors_within(
-                        &tree,
-                        q,
-                        eps,
-                        use_chebyshev,
-                        exclusive,
-                        &mut scratch,
-                    );
+                    let want = brute_force_count(&points, q, eps, metric, exclusive);
+                    let got_sorted = sorted.count_within(q, eps, exclusive);
                     assert_eq!(
                         got_sorted, want,
-                        "brute mismatch i={i} cheb={use_chebyshev} excl={exclusive}"
+                        "brute mismatch i={i} metric={metric:?} excl={exclusive}"
                     );
-                    assert_eq!(
-                        got_sorted, got_kiddo,
-                        "kiddo mismatch i={i} cheb={use_chebyshev} excl={exclusive}"
-                    );
+                    if metric.is_chebyshev() || metric.is_euclidean() {
+                        let use_cheb = metric.is_chebyshev();
+                        let got_kiddo = count_neighbors_within(
+                            &tree,
+                            q,
+                            eps,
+                            use_cheb,
+                            exclusive,
+                            &mut scratch,
+                        );
+                        assert_eq!(
+                            got_sorted, got_kiddo,
+                            "kiddo mismatch i={i} cheb={use_cheb} excl={exclusive}"
+                        );
+                    }
                 }
             }
         }
@@ -1372,11 +1560,19 @@ mod ksg_count_tests {
     fn boundary_ties_flip_only_at_inclusive() {
         let raw = array![[0.0], [0.25], [-0.5], [0.75]];
         let points = NdDataset::<1>::points_as_vec(raw);
-        let sorted = SortedSpace::new(points.clone());
 
         // Query at origin, eps = 0.25: only the self point and +0.25 qualify.
-        assert_eq!(sorted.count_within(&[0.0], 0.25, true, true), 1);
-        assert_eq!(sorted.count_within(&[0.0], 0.25, true, false), 2);
+        for metric in [
+            MinkowskiP::ONE,
+            MinkowskiP::new(1.5),
+            MinkowskiP::TWO,
+            MinkowskiP::THREE,
+            MinkowskiP::INF,
+        ] {
+            let sorted = SortedSpace::new(points.clone(), metric);
+            assert_eq!(sorted.count_within(&[0.0], 0.25, true), 1);
+            assert_eq!(sorted.count_within(&[0.0], 0.25, false), 2);
+        }
     }
 
     /// `eps == 0` with inclusive boundaries still counts coincident points
@@ -1386,10 +1582,18 @@ mod ksg_count_tests {
     fn zero_epsilon_counts_coincident_points_when_inclusive() {
         let raw = array![[1.5], [1.5], [1.5], [2.0]];
         let points = NdDataset::<1>::points_as_vec(raw);
-        let sorted = SortedSpace::new(points.clone());
 
-        assert_eq!(sorted.count_within(&[1.5], 0.0, true, true), 0);
-        assert_eq!(sorted.count_within(&[1.5], 0.0, true, false), 3);
+        for metric in [
+            MinkowskiP::ONE,
+            MinkowskiP::new(1.5),
+            MinkowskiP::TWO,
+            MinkowskiP::THREE,
+            MinkowskiP::INF,
+        ] {
+            let sorted = SortedSpace::new(points.clone(), metric);
+            assert_eq!(sorted.count_within(&[1.5], 0.0, true), 0);
+            assert_eq!(sorted.count_within(&[1.5], 0.0, false), 3);
+        }
     }
 
     /// When $q_0 = -\varepsilon$ the sum $q_0 + \varepsilon$ cancels to zero,
@@ -1400,12 +1604,89 @@ mod ksg_count_tests {
     fn window_survives_catastrophic_cancellation() {
         let raw = array![[-0.1], [1e-300], [5e-17], [0.5]];
         let points = NdDataset::<1>::points_as_vec(raw);
-        let sorted = SortedSpace::new(points.clone());
 
         // Query sits at exactly -eps: the far edge of its ball is ~0.
         // Self and 1e-300 are within rounded distance eps; 5e-17 already
         // lands ~4 ulps above eps after rounding, so it is out for kiddo too.
-        assert_eq!(sorted.count_within(&[-0.1], 0.1, true, false), 2);
-        assert_eq!(sorted.count_within(&[-0.1], 0.1, true, true), 1);
+        for metric in [
+            MinkowskiP::ONE,
+            MinkowskiP::new(1.5),
+            MinkowskiP::TWO,
+            MinkowskiP::THREE,
+            MinkowskiP::INF,
+        ] {
+            let sorted = SortedSpace::new(points.clone(), metric);
+            assert_eq!(sorted.count_within(&[-0.1], 0.1, false), 2);
+            assert_eq!(sorted.count_within(&[-0.1], 0.1, true), 1);
+        }
+    }
+
+    /// The metric is validated/canonicalized once when the space is built:
+    /// `+inf` normalizes to Chebyshev and invalid powers are rejected, so the
+    /// per-query scans never re-dispatch or call a validator on corrupted
+    /// internal state.
+    #[test]
+    fn sorted_space_canonicalizes_metric_and_rejects_invalid() {
+        let raw = array![[0.0, 0.0], [0.5, -0.25], [1.0, 1.0], [0.0, 0.25]];
+        let points = NdDataset::<2>::points_as_vec(raw);
+        let chebyshev = SortedSpace::new(points.clone(), MinkowskiP::INF);
+        let corrupted_inf =
+            SortedSpace::new(points.clone(), MinkowskiP::invalid_for_test(f64::INFINITY));
+        assert_eq!(corrupted_inf.metric, MinkowskiP::INF);
+
+        for q in &points {
+            for eps in [0.0, 0.25, 0.75] {
+                for exclusive in [true, false] {
+                    assert_eq!(
+                        corrupted_inf.count_within(q, eps, exclusive),
+                        chebyshev.count_within(q, eps, exclusive)
+                    );
+                }
+            }
+        }
+
+        for bad in [f64::NAN, 0.0, 0.5, 0.999, -1.0, f64::NEG_INFINITY] {
+            assert!(
+                std::panic::catch_unwind(|| {
+                    SortedSpace::new(points.clone(), MinkowskiP::invalid_for_test(bad))
+                })
+                .is_err(),
+                "SortedSpace must reject invalid p={bad}"
+            );
+        }
+    }
+
+    /// The estimator defensively canonicalizes a corrupted public `metric`
+    /// field before dispatching the specialized scans.
+    #[test]
+    fn cmi_canonicalizes_corrupted_metric_field() {
+        let x = array![[0.0], [1.0], [2.0], [0.5]];
+        let y = array![[0.25], [0.75], [1.5], [2.0]];
+        let z = array![[1.0], [0.0], [2.0], [0.5]];
+        let make = || {
+            KsgConditionalMutualInformation::<1, 1, 1, 3, 2, 2>::new(
+                &[x.clone(), y.clone()],
+                &z,
+                1,
+                0.0,
+            )
+        };
+
+        let normalized = make().with_metric(MinkowskiP::INF);
+        let mut corrupted_inf = make();
+        corrupted_inf.metric = MinkowskiP::invalid_for_test(f64::INFINITY);
+        assert_eq!(corrupted_inf.local_values(), normalized.local_values());
+
+        for bad in [f64::NAN, 0.0, 0.5, -1.0, f64::NEG_INFINITY] {
+            let mut corrupted = make();
+            corrupted.metric = MinkowskiP::invalid_for_test(bad);
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = corrupted.local_values();
+                }))
+                .is_err(),
+                "CMI must reject invalid p={bad}"
+            );
+        }
     }
 }

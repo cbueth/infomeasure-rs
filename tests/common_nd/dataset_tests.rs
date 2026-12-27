@@ -11,6 +11,13 @@ use infomeasure::estimators::approaches::common_nd::dataset::NdDataset;
 use infomeasure::estimators::approaches::expfam::utils::knn_radii;
 
 fn brute_force_lp<const K: usize>(points: &[[f64; K]], p: f64, i: usize, j: usize) -> f64 {
+    if p.is_infinite() {
+        return points[i]
+            .iter()
+            .zip(points[j].iter())
+            .map(|(pi, pj)| (pi - pj).abs())
+            .fold(0.0_f64, f64::max);
+    }
     let mut acc = 0.0;
     for (pi, pj) in points[i].iter().zip(points[j].iter()) {
         acc += (pi - pj).abs().powf(p);
@@ -69,7 +76,7 @@ fn nd_dataset_kth_neighbor_radii_minkowski_fractional_p() {
     let p = 1.5f64;
     let k = 1usize;
 
-    // Dataset method (uses O(N^2) for non {1,2})
+    // Dataset method (specialized KD-tree for p = 1/2/3/inf; runtime KD-tree for arbitrary p)
     let r = ds.kth_neighbor_radii_minkowski(p, k);
 
     // Independent brute-force in the test for expected radii
@@ -92,6 +99,51 @@ fn nd_dataset_kth_neighbor_radii_minkowski_fractional_p() {
     }
 }
 
+#[rstest]
+#[case(1.0)]
+#[case(1.5)]
+#[case(2.0)]
+#[case(3.0)]
+#[case(f64::INFINITY)]
+fn nd_dataset_kth_neighbor_radii_metric_dispatch_matches_bruteforce(#[case] p: f64) {
+    let data: Array2<f64> = array![
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [0.0, 3.0],
+        [1.5, 1.5],
+        [-1.0, 2.0],
+        [2.5, -0.5],
+        [0.0, 0.0]
+    ];
+    let ds = NdDataset::<2>::from_array2(data);
+    let k = 2usize;
+
+    let got = ds.kth_neighbor_radii_minkowski(p, k);
+    let metric = infomeasure::estimators::approaches::common_nd::MinkowskiP::new(p);
+    let got_with_metric = ds.kth_neighbor_radii_with_metric(metric, k);
+    assert_eq!(got, got_with_metric);
+
+    let points = ds.points.clone();
+    for (i, &radius) in got.iter().enumerate() {
+        let mut dists: Vec<f64> = (0..points.len())
+            .filter(|&j| j != i)
+            .map(|j| brute_force_lp(&points, p, i, j))
+            .collect();
+        dists.sort_by(|a, b| a.total_cmp(b));
+        assert_abs_diff_eq!(radius, dists[k - 1], epsilon = 1e-11);
+    }
+
+    if metric.p() == 1.0 {
+        assert_eq!(got, ds.kth_neighbor_radii_manhattan(k));
+    } else if metric.is_euclidean() {
+        assert_eq!(got, ds.kth_neighbor_radii_euclidean(k));
+    } else if metric.p() == 3.0 {
+        assert_eq!(got, ds.kth_neighbor_radii_three(k));
+    } else if metric.is_chebyshev() {
+        assert_eq!(got, ds.kth_neighbor_radii_chebyshev(k));
+    }
+}
+
 #[test]
 fn nd_dataset_edge_cases_empty() {
     let empty = Array2::<f64>::zeros((0, 2));
@@ -106,6 +158,9 @@ fn nd_dataset_edge_cases_empty() {
 #[case::manhattan("manhattan", 2, None)]
 #[case::minkowski("minkowski", 2, Some(2.0))]
 #[case::minkowski_invalid_p("minkowski", 1, Some(0.0))]
+#[case::minkowski_invalid_p_below_one("minkowski", 1, Some(0.5))]
+#[case::minkowski_invalid_nan("minkowski", 1, Some(f64::NAN))]
+#[case::minkowski_invalid_neg_inf("minkowski", 1, Some(f64::NEG_INFINITY))]
 fn nd_dataset_panics(#[case] metric: &str, #[case] k: usize, #[case] p: Option<f64>) {
     let data: Array2<f64> = array![[0.0, 0.0], [1.0, 0.0]];
     let ds = NdDataset::<2>::from_array2(data);

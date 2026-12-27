@@ -90,6 +90,10 @@ name = "entropy_expfam"
 harness = false
 
 [[bench]]
+name = "expfam_minkowski"
+harness = false
+
+[[bench]]
 name = "mi"
 harness = false
 

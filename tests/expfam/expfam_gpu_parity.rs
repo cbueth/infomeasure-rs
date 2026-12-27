@@ -206,3 +206,36 @@ macro_rules! tsallis_parity_test {
 tsallis_parity_test!(tsallis_gpu_parity_d8, 8);
 #[cfg(feature = "gpu")]
 tsallis_parity_test!(tsallis_gpu_parity_d16, 16);
+
+/// Metrics without shader support (anything other than p=2/inf) must bypass
+/// the dense GPU tier and produce bit-identical results to `force_cpu(true)`.
+/// This test needs no hardware adapter: the fallback decision happens before
+/// any device context is requested.
+#[rstest]
+#[cfg(feature = "gpu")]
+fn gpu_declines_unsupported_metrics_and_falls_back_to_cpu(#[values(1.0, 1.5, 3.0)] p: f64) {
+    let data = gaussian_nd(8, SIZE);
+
+    let mut gpu = KozachenkoLeonenkoEntropy::<8>::new(data.clone(), K, 0.0).with_minkowski_p(p);
+    gpu.set_force_cpu(false);
+    let mut cpu = KozachenkoLeonenkoEntropy::<8>::new(data, K, 0.0).with_minkowski_p(p);
+    cpu.set_force_cpu(true);
+
+    let gpu_value = gpu.global_value();
+    let cpu_value = cpu.global_value();
+    assert_eq!(
+        gpu_value.to_bits(),
+        cpu_value.to_bits(),
+        "p={p}: GPU path should fall back to CPU"
+    );
+    let gpu_local = gpu.local_values().to_vec();
+    let cpu_local = cpu.local_values().to_vec();
+    assert_eq!(gpu_local.len(), cpu_local.len());
+    for (index, (g, c)) in gpu_local.iter().zip(cpu_local.iter()).enumerate() {
+        assert_eq!(
+            g.to_bits(),
+            c.to_bits(),
+            "p={p} local[{index}] must match CPU fallback"
+        );
+    }
+}

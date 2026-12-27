@@ -55,6 +55,9 @@ pub mod expfam;
 pub mod kernel;
 pub mod ordinal;
 
+/// Validated Minkowski power selector shared by the continuous estimators.
+pub use common_nd::metric::MinkowskiP;
+
 // Unified re-exports for common estimators so tests and users can import
 // infomeasure::estimators::approaches::* ergonomically.
 // Discrete estimators

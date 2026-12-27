@@ -16,6 +16,7 @@
 //! the CPU. Parity with the CPU path is exact up to f32 rounding of the
 //! distance itself (see the module tests).
 
+use crate::estimators::approaches::common_nd::metric::{MinkowskiP, MinkowskiPKind};
 use crate::estimators::gpu::{BatchJob, GpuContext, ShaderKind};
 use ndarray::ArrayView2;
 
@@ -76,15 +77,22 @@ fn knn_eligible(n_data: usize, n_query: usize, k: usize, self_query: bool, dim: 
 /// Dense k-th-neighbour radii on the GPU, or `None` when the tier does not
 /// apply (below the gate, unsupported `k`/metric, no adapter, any GPU error).
 ///
-/// Returns distances exactly like the CPU helpers: the Chebyshev distance for
-/// the Chebyshev metric, and the Euclidean distance (square root applied on the
-/// host) otherwise.
+/// Only `p = 2` (Euclidean, squared distance in the shader) and `p = inf`
+/// (Chebyshev) have shader support; every other metric returns `None` so the
+/// caller falls back to the CPU path. Returns distances exactly like the CPU
+/// helpers: the Chebyshev distance for the Chebyshev metric, and the Euclidean
+/// distance (square root applied on the host) otherwise.
 pub(crate) fn knn_radii_gpu<const K: usize>(
     data: ArrayView2<'_, f64>,
     k: usize,
     at: Option<ArrayView2<'_, f64>>,
-    use_chebyshev: bool,
+    metric: MinkowskiP,
 ) -> Option<Vec<f64>> {
+    let use_chebyshev = match metric.canonicalize().kind() {
+        MinkowskiPKind::Two => false,
+        MinkowskiPKind::Inf => true,
+        MinkowskiPKind::One | MinkowskiPKind::Three | MinkowskiPKind::General(_) => return None,
+    };
     if data.ncols() != K {
         return None;
     }
@@ -164,6 +172,25 @@ mod tests {
         if dim > 0 {
             assert!(!knn_eligible(gate, gate, 3, false, dim - 1));
         }
+    }
+
+    #[test]
+    fn unsupported_metrics_decline_gpu_tier() {
+        let data: ndarray::Array2<f64> = array![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        for metric in [
+            MinkowskiP::ONE,
+            MinkowskiP::THREE,
+            MinkowskiP::new(1.5),
+            MinkowskiP::new(2.5),
+        ] {
+            assert!(!metric.gpu_supported());
+            assert!(
+                knn_radii_gpu::<2>(data.view(), 1, None, metric).is_none(),
+                "metric {metric:?} must fall back to CPU"
+            );
+        }
+        assert!(MinkowskiP::TWO.gpu_supported());
+        assert!(MinkowskiP::INF.gpu_supported());
     }
 
     #[test]

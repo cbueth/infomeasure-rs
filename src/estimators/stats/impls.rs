@@ -84,7 +84,7 @@ macro_rules! impl_ksg_mi_resample {
                 est.ksg_type = self.ksg_type;
                 est.base = self.base;
                 est.noise_level = self.noise_level;
-                est.use_chebyshev = self.use_chebyshev;
+                est.metric = self.metric;
                 est
             }
         }
@@ -132,7 +132,7 @@ macro_rules! impl_ksg_cmi_resample {
                 est.ksg_type = self.ksg_type;
                 est.base = self.base;
                 est.noise_level = self.noise_level;
-                est.use_chebyshev = self.use_chebyshev;
+                est.metric = self.metric;
                 est
             }
         }
@@ -403,7 +403,7 @@ impl<
         )
         .with_type(self.internal_cmi.ksg_type)
         .with_base(self.internal_cmi.base)
-        .with_chebyshev(self.internal_cmi.use_chebyshev)
+        .with_metric(self.metric)
     }
 }
 
@@ -470,7 +470,7 @@ impl<
         )
         .with_type(self.internal_cmi.ksg_type)
         .with_base(self.internal_cmi.base)
-        .with_chebyshev(self.internal_cmi.use_chebyshev)
+        .with_metric(self.metric)
     }
 }
 
@@ -1395,5 +1395,54 @@ mod tests {
         );
         cte.set_force_cpu(true);
         assert_prepared_matches_resampled!(10, cte);
+    }
+
+    #[test]
+    fn ksg_resample_wrappers_preserve_minkowski_metric() {
+        use crate::estimators::approaches::common_nd::metric::MinkowskiP;
+        use crate::estimators::approaches::expfam::ksg::{
+            KsgConditionalMutualInformation, KsgConditionalTransferEntropy, KsgMutualInformation2,
+            KsgTransferEntropy,
+        };
+
+        let x = ramp(30).insert_axis(Axis(1));
+        let y = wave(30).insert_axis(Axis(1));
+        let z = ramp(30).mapv(|v| (v * 0.41).cos()).insert_axis(Axis(1));
+
+        let mi = KsgMutualInformation2::<2, 1, 1>::new(&[x.clone(), y.clone()], 3, 0.0)
+            .with_minkowski_p(1.5);
+        let mi_metric = MinkowskiP::new(1.5);
+        let mut rng = make_rng(Some(5));
+        let mi_resampled = mi.resampled(TestMethod::Permutation, &mut rng);
+        assert_eq!(mi_resampled.metric, mi_metric);
+        assert!(!mi_resampled.use_chebyshev());
+
+        let cmi = KsgConditionalMutualInformation::<1, 1, 1, 3, 2, 2>::new(
+            &[x.clone(), y.clone()],
+            &z,
+            3,
+            0.0,
+        )
+        .with_minkowski_p(3.0);
+        let mut rng = make_rng(Some(6));
+        let cmi_resampled = cmi.resampled(TestMethod::Permutation, &mut rng);
+        assert_eq!(cmi_resampled.metric, MinkowskiP::THREE);
+        assert!(!cmi_resampled.use_chebyshev());
+
+        let te = KsgTransferEntropy::<1, 1, 1, 1, 1, 3, 2, 1, 2>::new(&x, &y, 3, 0.0)
+            .with_minkowski_p(1.5);
+        let mut rng = make_rng(Some(7));
+        let te_resampled = te.resampled(TestMethod::Permutation, &mut rng);
+        assert_eq!(te_resampled.metric, mi_metric);
+        assert_eq!(te_resampled.internal_cmi.metric, mi_metric);
+
+        let cte = KsgConditionalTransferEntropy::<1, 1, 1, 1, 1, 1, 1, 4, 3, 2, 3>::new(
+            &x, &y, &z, 3, 0.0,
+        )
+        .with_minkowski_p(3.0);
+        let mut rng = make_rng(Some(8));
+        let cte_resampled = cte.resampled(TestMethod::Permutation, &mut rng);
+        assert_eq!(cte_resampled.metric, MinkowskiP::THREE);
+        assert_eq!(cte_resampled.internal_cmi.metric, MinkowskiP::THREE);
     }
 }
