@@ -31,6 +31,16 @@
 //! and [`jsd_kernel_nd`](crate::estimators::composite_measures::jsd_kernel_nd)
 //! pool the samples into a single kernel density estimate.
 //!
+//! All entry points are fallible and validate their inputs. Discrete weights are
+//! normalized only when they match the number of distributions, are finite and
+//! non-negative, and have a finite positive sum. A single valid distribution
+//! returns `0.0`, while an empty input slice is an error. Kernel entry points
+//! validate bandwidth/kernel configuration and every input (shape, non-emptiness,
+//! finiteness) before constructing the pooled estimate. Kernel JSD concatenates
+//! samples in input order for the pooled estimate and averages the per-input
+//! marginal entropies with uniform $1/n$ weights, so unequal sample lengths can
+//! yield a negative value.
+//!
 //! JSD is **not** a cross-entropy wrapper: it requires a well-defined mixture
 //! distribution. Differential and generalized-entropy estimators
 //! (Kozachenko–Leonenko, Rényi, Tsallis) therefore do not support it.
@@ -43,13 +53,17 @@
 //! // Discrete: symmetric, 0 <= JSD <= ln(n)
 //! let p = Entropy::new_discrete(array![0, 0, 0, 1, 1, 2, 3, 4]);
 //! let q = Entropy::new_discrete(array![0, 0, 1, 1, 1, 2, 2, 4]);
-//! let d = jsd(&[p, q], None);
+//! let d = jsd(&[p, q], None).expect("valid discrete JSD inputs");
 //! assert!(d >= 0.0);
 //!
 //! // Kernel: continuous data of the same dimension
 //! let x = array![1.0, 2.0, 2.5, 4.0, 5.0];
 //! let y = array![1.5, 2.2, 3.0, 4.4, 5.5];
-//! assert!(jsd_kernel_1d(&[x, y], None, 1.0, "gaussian").is_finite());
+//! assert!(
+//!     jsd_kernel_1d(&[x, y], 1.0, "gaussian")
+//!         .expect("valid kernel JSD inputs")
+//!         .is_finite()
+//! );
 //! ```
 //!
 //! ## See Also

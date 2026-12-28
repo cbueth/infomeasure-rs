@@ -391,6 +391,17 @@ fn normalize_kernel_type(kernel_type: &str) -> Result<String, KernelError> {
     }
 }
 
+/// Validates a kernel bandwidth/kernel-type pair and returns the normalized
+/// kernel name. Shared by kernel constructors and composite measures that need
+/// to reject invalid kernel configuration before inspecting data.
+pub(crate) fn validate_kernel_config(
+    bandwidth: f64,
+    kernel_type: &str,
+) -> Result<String, KernelError> {
+    validate_bandwidth(bandwidth)?;
+    normalize_kernel_type(kernel_type)
+}
+
 fn densities_to_local_entropy(densities: Array1<f64>, preserve_nan: bool) -> Array1<f64> {
     // Python reference: zero densities are replaced by NaN before `-log`,
     // then NaN local contributions (including NaN densities from degenerate
@@ -2187,8 +2198,7 @@ impl<const K: usize> KernelEntropy<K> {
         bandwidth: f64,
         eigen_threshold: f64,
     ) -> Result<Self, KernelError> {
-        validate_bandwidth(bandwidth)?;
-        normalize_kernel_type(kernel_type)?;
+        let _ = validate_kernel_config(bandwidth, kernel_type)?;
         if !eigen_threshold.is_finite() || eigen_threshold < 0.0 {
             return Err(KernelError::InvalidEigenThreshold {
                 threshold: eigen_threshold,
@@ -2235,8 +2245,7 @@ impl<const K: usize> KernelEntropy<K> {
         kernel_type: String,
         bandwidth: f64,
     ) -> Result<Self, KernelError> {
-        validate_bandwidth(bandwidth)?;
-        normalize_kernel_type(&kernel_type)?;
+        let _ = validate_kernel_config(bandwidth, &kernel_type)?;
         let data = data.into();
         let (_, points) = Self::collect_points(&data);
         let points = points?;
@@ -2438,8 +2447,7 @@ impl<const K: usize> KernelEntropy<K> {
         let n_samples = points.len();
         let (means, std_devs) = Self::compute_means_and_std_devs(&points);
         let raw_kernel_lower = kernel_type.to_lowercase();
-        let config_result =
-            validate_bandwidth(bandwidth).and_then(|()| normalize_kernel_type(kernel_type));
+        let config_result = validate_kernel_config(bandwidth, kernel_type);
         let normalized_kernel = match config_result {
             Ok(kernel) => kernel,
             Err(error) => {

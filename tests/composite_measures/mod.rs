@@ -5,5 +5,6 @@
 //! Module containing tests for the composite measures KLD and JSD.
 mod jsd_parity;
 mod jsd_sanity;
+mod jsd_validation;
 mod kld_parity;
 mod kld_sanity;
