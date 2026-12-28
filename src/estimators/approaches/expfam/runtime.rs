@@ -2,29 +2,43 @@
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! # Runtime-dimensional exponential-family entropy API
+//! # Runtime-dimensional exponential-family API
 //!
 //! Enabled by the off-by-default `expfam-runtime` Cargo feature so core
 //! consumers do not compile the 32 const-K runtime dispatch monomorphizations.
 //!
 //! This module is the additive, runtime-dimensional entry point for the
-//! exponential-family entropy and cross-entropy estimators:
+//! exponential-family estimators:
 //!
 //! - Kozachenko-Leonenko: [`kl_entropy`] (global and local) and
 //!   [`kl_cross_entropy`] (global only);
-//! - Rényi: [`renyi_entropy`] and [`renyi_cross_entropy`] (global only);
-//! - Tsallis: [`tsallis_entropy`] and [`tsallis_cross_entropy`] (global only).
+//! - Rényi: [`renyi_entropy`], [`renyi_cross_entropy`], [`renyi_mi`] and
+//!   [`renyi_cmi`] (global only);
+//! - Tsallis: [`tsallis_entropy`], [`tsallis_cross_entropy`], [`tsallis_mi`]
+//!   and [`tsallis_cmi`] (global only);
+//! - KSG: [`ksg_mi`] and [`ksg_cmi`] (global and local).
 //!
 //! Inputs are borrowed `ArrayView2<'_, f64>` blocks (rows = samples,
 //! columns = dimensions). A single view is a simple entropy/cross-entropy
 //! input; several views are concatenated in block order into one joint density
-//! space. Each density space's runtime dimension `K = 1..=32` is dispatched
-//! **once** through the single shared const-K match to a type-erased runtime
-//! space handle, which reuses the existing const-generic
-//! [`KozachenkoLeonenkoEntropy`](crate::estimators::approaches::expfam::kozachenko_leonenko::KozachenkoLeonenkoEntropy),
-//! [`RenyiEntropy`](crate::estimators::approaches::expfam::renyi::RenyiEntropy) and
-//! [`TsallisEntropy`](crate::estimators::approaches::expfam::tsallis::TsallisEntropy)
-//! estimators and their formulas. No Python/PyO3 dependency is involved.
+//! space. MI and CMI take one block (or several blocks) per data variable and,
+//! for CMI, one or more condition blocks; all blocks must have the same row
+//! count. Each density space's runtime dimension `K = 1..=32` is dispatched
+//! **once** through the shared const-K match to a type-erased runtime handle,
+//! which reuses the existing const-generic estimators and formulas
+//! ([`KozachenkoLeonenkoEntropy`](crate::estimators::approaches::expfam::kozachenko_leonenko::KozachenkoLeonenkoEntropy),
+//! [`RenyiEntropy`](crate::estimators::approaches::expfam::renyi::RenyiEntropy),
+//! [`TsallisEntropy`](crate::estimators::approaches::expfam::tsallis::TsallisEntropy),
+//! the shared KSG sorted-space neighbour counting and joint-radius helpers). No
+//! Python/PyO3 dependency is involved.
+//!
+//! KSG MI generalizes the core 2..=6 variable formula to any number of variable
+//! blocks (at least two, combined joint dimension at most [`MAX_DIMENSION`]).
+//! KSG CMI takes exactly two data variable blocks plus condition blocks.
+//! Rényi/Tsallis MI uses the same entropy-summation formula as the core
+//! 2..=6 variable const estimators generalized to any `>= 2` variable blocks,
+//! and their CMI takes two data variables and arbitrary condition blocks
+//! combined into one conditioning space.
 //!
 //! ## Metrics, base scaling and values
 //!
@@ -32,14 +46,15 @@
 //! [`MinkowskiP`](crate::estimators::approaches::common_nd::metric::MinkowskiP)
 //! selector (`p = 1`, `2`, `3`,
 //! `+inf`, or any finite `p >= 1`). The defaults match the const-generic
-//! estimators: Chebyshev (`p = +inf`) for KL and Euclidean (`p = 2`) for
-//! Rényi/Tsallis. Metrics other than `p = 2`/`+inf` always run on the CPU.
+//! estimators: Chebyshev (`p = +inf`) for KL and KSG MI/CMI, Euclidean
+//! (`p = 2`) for Rényi/Tsallis. Metrics other than `p = 2`/`+inf` always run on
+//! the CPU.
 //!
 //! For valid inputs and sample bounds, values follow the core/Python formulas
 //! exactly, including base scaling:
 //!
-//! - KL entropy/local/cross values are divided by `ln(base)`; `base` must be
-//!   finite, positive and not `1`.
+//! - KL and KSG MI/CMI local/global values are divided by `ln(base)`; `base`
+//!   must be finite, positive and not `1`.
 //! - Rényi values use `ln(base)` in every branch; `base` must be finite,
 //!   positive and not `1`.
 //! - Tsallis with `q == 1` is the Shannon branch and uses `ln(base)`; `base`
@@ -48,25 +63,29 @@
 //!   value `(I_q - 1) / (1 - q)` is returned.
 //!
 //! Invalid-sample edge behavior is intentionally stricter than the const
-//! wrappers: empty data, `k >= N` self-queries, `k > len(Q)` cross queries and
-//! non-finite input are rejected up front with structured [`ExpfamError`]
-//! values, whereas some const/Python paths return `NaN`/`+inf` or panic. Valid
-//! inputs retain the exact core/Python local conventions.
+//! wrappers: empty data, mismatched rows, `k >= N` self-queries, `k > len(Q)`
+//! cross queries and non-finite input are rejected up front with structured
+//! [`ExpfamError`] values, whereas some const/Python paths return `NaN`/`+inf`
+//! or panic. Valid inputs retain the exact core/Python local conventions.
 //!
-//! Local values are returned in input row order for KL entropy only. Rényi and
+//! Local values are returned in input row order for KL entropy and KSG
+//! MI/CMI; their global value is the mean of the local values. Rényi and
 //! Tsallis are global-only, and cross-entropy never returns locals; requesting
 //! unsupported locals returns [`ExpfamError::LocalValuesUnsupported`].
 //!
-//! ## Noise policy (KL)
+//! ## Noise policy (KL and KSG)
 //!
-//! KL measures take a [`NoiseConfig`] with a non-negative finite level and an
-//! optional scalar seed. When the level is zero (the default, and the required
-//! setting when Python pre-generates noise), no native noise is added. When the
-//! level is positive, Gaussian noise is added once per input coordinate at
-//! measure entry — before concatenation/embedding and before neighbor search —
-//! using a deterministic native RNG seeded from the optional scalar seed. A
-//! seeded call is reproducible bit-for-bit; without a seed a fresh system RNG
-//! is used. Rényi/Tsallis have no noise parameter, matching the Python surface.
+//! KL and KSG measures take a [`NoiseConfig`] with a non-negative finite level
+//! and an optional scalar seed. When the level is zero (the default, and the
+//! required setting when Python pre-generates noise), no native noise is added.
+//! When the level is positive, Gaussian noise is added once per input
+//! coordinate at measure entry — before concatenation/embedding and before any
+//! neighbor search, in variable-block order and then condition-block order for
+//! CMI — using a deterministic native RNG seeded from the optional scalar seed.
+//! A seeded call is reproducible bit-for-bit; without a seed a fresh system RNG
+//! is used. The const engines are built with zero noise internally so noise can
+//! never be applied twice. Rényi/Tsallis have no noise parameter, matching the
+//! Python surface.
 //!
 //! RNG sequences for native nonzero noise are intentionally not expected to
 //! match NumPy bit-for-bit; statistical parity remains Python-owned.
@@ -74,49 +93,62 @@
 //! ## Validation and errors
 //!
 //! Runtime entry points validate configuration, worker policy, block counts,
-//! row/column shapes, finite values, dimensions (`1..=32`), sample bounds for
-//! `k`, base scaling, parameter domains, noise and metric selection up front,
-//! and return structured [`ExpfamError`] values. Invalid user input never
-//! panics or asserts. Constant/duplicate data is valid and follows the core
-//! zero-distance semantics; `N = 1` self-queries fail with
+//! row/column shapes, finite values, dimensions (`1..=32` per density space),
+//! sample bounds for `k`, base scaling, parameter domains, noise and metric
+//! selection up front, and return structured [`ExpfamError`] values. Invalid
+//! user input never panics or asserts. Constant/duplicate data is valid and
+//! follows the core zero-distance semantics; `N = 1` self-queries fail with
 //! [`ExpfamError::InsufficientSelfSamples`] because no neighbor exists.
 //!
 //! ## Worker policy and GPU eligibility
 //!
 //! `force_cpu` is propagated to every estimator in a density space (and to
-//! both P and Q in cross-entropy), preserving the existing GPU size/dimension
-//! gates and metric eligibility (`p = 2` or `+inf` only). [`WorkerPolicy`]
-//! mirrors the kernel runtime API: `Default` uses the global environment,
-//! `Serial` installs a cached single-thread scoped pool, and `Threads(n)`
-//! installs a cached `n`-thread scoped pool; feature-off builds run serially.
-//! Note that the current KL/Rényi/Tsallis entropy/cross paths execute their
-//! kNN queries serially even when the `parallel` feature is enabled; the
-//! worker policy is the shared foundation for the future query-parallel KSG
-//! metric/counting paths.
+//! both P and Q in cross-entropy and to every entropy sub-estimator of
+//! Rényi/Tsallis MI/CMI), preserving the existing GPU size/dimension gates and
+//! metric eligibility (`p = 2` or `+inf` only). The KSG MI/CMI core path has no
+//! dense GPU tier (matching the const-generic KSG estimators), so `force_cpu`
+//! is accepted for interface consistency and does not change those results.
+//! [`WorkerPolicy`] mirrors the kernel runtime API: `Default` uses the global
+//! environment, `Serial` installs a cached single-thread scoped pool, and
+//! `Threads(n)` installs a cached `n`-thread scoped pool; feature-off builds
+//! run serially. KSG MI/CMI use the same query-parallel joint-radius and
+//! marginal-counting loops as the const-generic KSG paths when `parallel` is
+//! enabled; the KL/Rényi/Tsallis entropy/cross paths (and Rényi/Tsallis MI/CMI
+//! entropy sub-estimators) still execute their kNN queries serially.
 //!
-//! TE/CTE embedding, KSG MI/CMI/TE/CTE and KSG metric-counting entry points are
-//! intentionally left to later slices; the shared column-plan, validation,
-//! worker and error types here are the foundation for them.
+//! TE/CTE embedding and KSG/Rényi/Tsallis TE/CTE entry points are intentionally
+//! left to later slices; the shared column-plan, validation, worker and error
+//! types here are the foundation for them.
+//!
+//! Performance note: CMI currently evaluates its entropy spaces / marginal
+//! counting passes separately (Rényi/Tsallis four entropy sub-estimates, KSG
+//! three marginal count passes). A fused single-pass CMI implementation is a
+//! future performance follow-up that would not change this API or its values.
 
 use super::kozachenko_leonenko::KozachenkoLeonenkoEntropy;
+use super::ksg::SortedSpace;
 use super::renyi::RenyiEntropy;
 use super::tsallis::TsallisEntropy;
-use super::utils::KsgType;
+use super::utils::{KsgType, kth_neighbor_radii_points};
 use crate::estimators::approaches::common_nd::dataset::NdDataset;
 use crate::estimators::approaches::common_nd::metric::MinkowskiP;
+#[cfg(feature = "parallel")]
+use crate::estimators::parallel::{PARALLEL_MIN_QUERIES, chunked_map};
 use crate::estimators::traits::{CrossEntropy, GlobalValue, LocalValues};
 use core::fmt;
 use ndarray::{Array1, Array2, ArrayView2};
 use rand::rngs::SmallRng;
 use rand::{SeedableRng, thread_rng};
 use rand_distr::{Distribution, Normal};
+use statrs::function::gamma::digamma;
 use std::any::Any;
 
 /// Maximum runtime density-space dimension supported by the shared const-K
 /// dispatcher.
 pub const MAX_DIMENSION: usize = 32;
 
-/// Requested output shape for entropy/joint-entropy runtime measures.
+/// Requested output shape for runtime measures (entropy, cross-entropy,
+/// mutual information and conditional mutual information).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputRequest {
     /// Compute only the global value; do not allocate a local result array.
@@ -186,6 +218,20 @@ pub enum ExpfamError {
         /// Minimum number of blocks required.
         minimum: usize,
         /// Number of blocks actually supplied.
+        actual: usize,
+    },
+    /// A fixed-variable measure supplied more blocks than it accepts.
+    TooManyVariables {
+        /// Maximum number of blocks accepted.
+        maximum: usize,
+        /// Number of blocks actually supplied.
+        actual: usize,
+    },
+    /// A conditional mutual information call supplied no condition blocks.
+    TooFewConditionBlocks {
+        /// Minimum number of condition blocks required.
+        minimum: usize,
+        /// Number of condition blocks actually supplied.
         actual: usize,
     },
     /// Input blocks in one density space have mismatched sample counts.
@@ -307,6 +353,14 @@ impl fmt::Display for ExpfamError {
                 f,
                 "expfam runtime requires at least {minimum} variable block(s), got {actual}"
             ),
+            Self::TooManyVariables { maximum, actual } => write!(
+                f,
+                "expfam runtime accepts at most {maximum} variable block(s), got {actual}"
+            ),
+            Self::TooFewConditionBlocks { minimum, actual } => write!(
+                f,
+                "expfam runtime requires at least {minimum} condition block(s), got {actual}"
+            ),
             Self::RowCountMismatch { expected, actual } => write!(
                 f,
                 "input row counts must match: expected {expected}, got {actual}"
@@ -376,7 +430,7 @@ impl fmt::Display for ExpfamError {
 
 impl std::error::Error for ExpfamError {}
 
-/// Native Gaussian noise configuration for KL runtime measures.
+/// Native Gaussian noise configuration for KL and KSG runtime measures.
 ///
 /// `level == 0.0` disables native noise entirely (the default). A positive
 /// finite level adds Gaussian noise with standard deviation `level` once per
@@ -446,6 +500,138 @@ impl NoiseConfig {
         }
     }
 }
+
+/// Validated configuration for KSG mutual information runtime measures.
+///
+/// Shared by [`ksg_mi`] and [`ksg_cmi`]; the [`KsgMiConfig`] and
+/// [`KsgCmiConfig`] aliases name the measure-specific configs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KsgConfig {
+    /// Neighbor order (`>= 1`; self-queries require `k < N`).
+    pub k: usize,
+    /// KSG type (Type I strict or Type II inclusive marginal counting).
+    pub ksg_type: KsgType,
+    /// Logarithm base (default `e`); must be finite, positive and not `1`.
+    pub base: f64,
+    /// Minkowski metric (default `+inf` / Chebyshev, matching the core KSG
+    /// estimator).
+    pub metric: MinkowskiP,
+    /// Native noise configuration (default zero).
+    pub noise: NoiseConfig,
+    /// Bypass any GPU kNN tier. KSG MI/CMI currently have no GPU tier, so this
+    /// is accepted for interface consistency and propagation.
+    pub force_cpu: bool,
+}
+
+impl KsgConfig {
+    /// Create a validated KSG configuration with core defaults (`Type1`,
+    /// natural log, Chebyshev metric, zero noise).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpfamError::InvalidK`] if `k == 0`.
+    pub fn new(k: usize) -> Result<Self, ExpfamError> {
+        let config = Self {
+            k,
+            ksg_type: KsgType::Type1,
+            base: std::f64::consts::E,
+            metric: MinkowskiP::INF,
+            noise: NoiseConfig::none(),
+            force_cpu: false,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Select the KSG type (Type1/Type2).
+    pub fn with_type(mut self, ksg_type: KsgType) -> Self {
+        self.ksg_type = ksg_type;
+        self
+    }
+
+    /// Set the logarithm base and validate it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpfamError::InvalidBase`] unless the base is finite, positive
+    /// and not `1`.
+    pub fn with_base(mut self, base: f64) -> Result<Self, ExpfamError> {
+        self.base = base;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Select a validated metric, canonicalized and validated before use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpfamError::InvalidMetric`] for corrupted internal metric
+    /// states (`NaN`, values below `1`, or `-inf`); `+inf` is canonicalized to
+    /// [`MinkowskiP::INF`].
+    pub fn with_metric(mut self, metric: MinkowskiP) -> Result<Self, ExpfamError> {
+        self.metric = validate_metric(metric)?;
+        Ok(self)
+    }
+
+    /// Select the Minkowski power `p >= 1` (finite or `+inf`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpfamError::InvalidMetric`] for `NaN`, values below `1`, or
+    /// `-inf`.
+    pub fn with_minkowski_p(mut self, p: f64) -> Result<Self, ExpfamError> {
+        let metric = MinkowskiP::try_new(p).map_err(|_| ExpfamError::InvalidMetric { p })?;
+        self.metric = metric;
+        Ok(self)
+    }
+
+    /// Set native noise level and optional scalar seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpfamError::InvalidNoise`] for negative or non-finite levels.
+    pub fn with_noise(mut self, level: f64, seed: Option<u64>) -> Result<Self, ExpfamError> {
+        self.noise = NoiseConfig::new(level, seed)?;
+        Ok(self)
+    }
+
+    /// Set the native noise configuration directly.
+    ///
+    /// # Errors
+    ///
+    /// Validates the supplied noise configuration.
+    pub fn with_noise_config(mut self, noise: NoiseConfig) -> Result<Self, ExpfamError> {
+        noise.validate()?;
+        self.noise = noise;
+        Ok(self)
+    }
+
+    /// Set whether to bypass any GPU kNN tier.
+    pub fn with_force_cpu(mut self, force_cpu: bool) -> Self {
+        self.force_cpu = force_cpu;
+        self
+    }
+
+    /// Validate all configuration fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured error for invalid `k`, base, metric or noise.
+    pub fn validate(&self) -> Result<(), ExpfamError> {
+        validate_k(self.k)?;
+        validate_base(self.base)?;
+        validate_metric(self.metric)?;
+        self.noise.validate()?;
+        Ok(())
+    }
+}
+
+/// Alias for the KSG mutual information configuration ([`KsgConfig`]).
+pub type KsgMiConfig = KsgConfig;
+
+/// Alias for the KSG conditional mutual information configuration
+/// ([`KsgConfig`]).
+pub type KsgCmiConfig = KsgConfig;
 
 /// Validated configuration for Kozachenko-Leonenko runtime measures.
 #[derive(Clone, Debug, PartialEq)]
@@ -659,6 +845,13 @@ impl RenyiConfig {
     }
 }
 
+/// Alias for the Rényi mutual information configuration ([`RenyiConfig`]).
+pub type RenyiMiConfig = RenyiConfig;
+
+/// Alias for the Rényi conditional mutual information configuration
+/// ([`RenyiConfig`]).
+pub type RenyiCmiConfig = RenyiConfig;
+
 /// Validated configuration for Tsallis runtime measures.
 ///
 /// For `q != 1`, `base` is ignored and not validated (matching the core/Python
@@ -759,6 +952,13 @@ impl TsallisConfig {
         Ok(())
     }
 }
+
+/// Alias for the Tsallis mutual information configuration ([`TsallisConfig`]).
+pub type TsallisMiConfig = TsallisConfig;
+
+/// Alias for the Tsallis conditional mutual information configuration
+/// ([`TsallisConfig`]).
+pub type TsallisCmiConfig = TsallisConfig;
 
 fn validate_k(k: usize) -> Result<(), ExpfamError> {
     if k == 0 {
@@ -874,6 +1074,22 @@ fn validate_blocks(
     blocks: &[ArrayView2<'_, f64>],
     minimum: usize,
 ) -> Result<ValidatedBlocks, ExpfamError> {
+    let validated = validate_blocks_unbounded(blocks, minimum)?;
+    if validated.cols > MAX_DIMENSION {
+        return Err(ExpfamError::UnsupportedDimension {
+            dimension: validated.cols,
+        });
+    }
+    Ok(validated)
+}
+
+/// Validate block counts, rows, columns and finite values without enforcing the
+/// per-density-space column cap; callers that combine groups into one density
+/// space check the combined dimension themselves.
+fn validate_blocks_unbounded(
+    blocks: &[ArrayView2<'_, f64>],
+    minimum: usize,
+) -> Result<ValidatedBlocks, ExpfamError> {
     let actual = blocks.len();
     if actual < minimum {
         return Err(ExpfamError::TooFewVariables { minimum, actual });
@@ -908,10 +1124,65 @@ fn validate_blocks(
             .checked_add(view.ncols())
             .ok_or(ExpfamError::DimensionOverflow)?;
     }
-    if cols > MAX_DIMENSION {
-        return Err(ExpfamError::UnsupportedDimension { dimension: cols });
-    }
     Ok(ValidatedBlocks { rows, cols })
+}
+
+fn validate_exact_variables(
+    variables: &[ArrayView2<'_, f64>],
+    expected: usize,
+) -> Result<(), ExpfamError> {
+    let actual = variables.len();
+    if actual < expected {
+        return Err(ExpfamError::TooFewVariables {
+            minimum: expected,
+            actual,
+        });
+    }
+    if actual > expected {
+        return Err(ExpfamError::TooManyVariables {
+            maximum: expected,
+            actual,
+        });
+    }
+    Ok(())
+}
+
+fn validate_condition_blocks(
+    condition: &[ArrayView2<'_, f64>],
+    minimum: usize,
+) -> Result<(), ExpfamError> {
+    let actual = condition.len();
+    if actual < minimum {
+        return Err(ExpfamError::TooFewConditionBlocks { minimum, actual });
+    }
+    Ok(())
+}
+
+fn validate_cmi_layout(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+) -> Result<ValidatedBlocks, ExpfamError> {
+    validate_exact_variables(variables, 2)?;
+    validate_condition_blocks(condition, 1)?;
+    let var_valid = validate_blocks_unbounded(variables, 2)?;
+    let cond_valid = validate_blocks_unbounded(condition, 1)?;
+    if var_valid.rows != cond_valid.rows {
+        return Err(ExpfamError::RowCountMismatch {
+            expected: var_valid.rows,
+            actual: cond_valid.rows,
+        });
+    }
+    let total = var_valid
+        .cols
+        .checked_add(cond_valid.cols)
+        .ok_or(ExpfamError::DimensionOverflow)?;
+    if total > MAX_DIMENSION {
+        return Err(ExpfamError::UnsupportedDimension { dimension: total });
+    }
+    Ok(ValidatedBlocks {
+        rows: var_valid.rows,
+        cols: total,
+    })
 }
 
 fn validate_self_k(k: usize, rows: usize) -> Result<(), ExpfamError> {
@@ -991,6 +1262,269 @@ impl NoiseRng {
             out.push(noisy);
         }
         Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generalized runtime KSG MI/CMI engine
+// ---------------------------------------------------------------------------
+
+macro_rules! dispatch_const_k {
+    ($dimension:expr, $func:ident $(, $arg:expr)*) => {
+        match $dimension {
+            1 => $func::<1>($($arg),*),
+            2 => $func::<2>($($arg),*),
+            3 => $func::<3>($($arg),*),
+            4 => $func::<4>($($arg),*),
+            5 => $func::<5>($($arg),*),
+            6 => $func::<6>($($arg),*),
+            7 => $func::<7>($($arg),*),
+            8 => $func::<8>($($arg),*),
+            9 => $func::<9>($($arg),*),
+            10 => $func::<10>($($arg),*),
+            11 => $func::<11>($($arg),*),
+            12 => $func::<12>($($arg),*),
+            13 => $func::<13>($($arg),*),
+            14 => $func::<14>($($arg),*),
+            15 => $func::<15>($($arg),*),
+            16 => $func::<16>($($arg),*),
+            17 => $func::<17>($($arg),*),
+            18 => $func::<18>($($arg),*),
+            19 => $func::<19>($($arg),*),
+            20 => $func::<20>($($arg),*),
+            21 => $func::<21>($($arg),*),
+            22 => $func::<22>($($arg),*),
+            23 => $func::<23>($($arg),*),
+            24 => $func::<24>($($arg),*),
+            25 => $func::<25>($($arg),*),
+            26 => $func::<26>($($arg),*),
+            27 => $func::<27>($($arg),*),
+            28 => $func::<28>($($arg),*),
+            29 => $func::<29>($($arg),*),
+            30 => $func::<30>($($arg),*),
+            31 => $func::<31>($($arg),*),
+            32 => $func::<32>($($arg),*),
+            dimension => Err(ExpfamError::UnsupportedDimension { dimension }),
+        }
+    };
+}
+
+trait MarginalCounter: Send + Sync {
+    fn sample_count(&self) -> usize;
+    /// Raw neighbour count around sample `index`, self included, using the same
+    /// strict/inclusive sorted-space scan as the const-generic KSG paths.
+    fn count_within_at(&self, index: usize, eps: f64, exclusive: bool) -> usize;
+}
+
+struct ConstMarginal<const D: usize> {
+    points: Vec<[f64; D]>,
+    sorted: SortedSpace<D>,
+}
+
+impl<const D: usize> MarginalCounter for ConstMarginal<D> {
+    fn sample_count(&self) -> usize {
+        self.points.len()
+    }
+
+    fn count_within_at(&self, index: usize, eps: f64, exclusive: bool) -> usize {
+        let Some(point) = self.points.get(index) else {
+            return 0;
+        };
+        self.sorted.count_within(point, eps, exclusive)
+    }
+}
+
+fn build_const_marginal<const D: usize>(
+    plan: &ColumnPlan<'_>,
+    metric: MinkowskiP,
+) -> Result<Box<dyn MarginalCounter>, ExpfamError> {
+    let points = plan.build_points::<D>()?;
+    let sorted = SortedSpace::new(points.clone(), metric);
+    Ok(Box::new(ConstMarginal { points, sorted }))
+}
+
+fn build_marginal_counter(
+    views: &[ArrayView2<'_, f64>],
+    rows: usize,
+    metric: MinkowskiP,
+) -> Result<Box<dyn MarginalCounter>, ExpfamError> {
+    let plan = ColumnPlan::from_views(views, rows);
+    let dimension = plan.ncols();
+    dispatch_const_k!(dimension, build_const_marginal, &plan, metric)
+}
+
+fn joint_radii_const<const K: usize>(
+    plan: &ColumnPlan<'_>,
+    k: usize,
+    metric: MinkowskiP,
+) -> Result<Vec<f64>, ExpfamError> {
+    let points = plan.build_points::<K>()?;
+    Ok(kth_neighbor_radii_points::<K>(&points, k, metric))
+}
+
+/// Compute joint k-th-neighbor radii through the shared const-K KSG helper.
+fn joint_radii(
+    plan: &ColumnPlan<'_>,
+    k: usize,
+    metric: MinkowskiP,
+) -> Result<Vec<f64>, ExpfamError> {
+    let dimension = plan.ncols();
+    dispatch_const_k!(dimension, joint_radii_const, plan, k, metric)
+}
+
+#[inline]
+fn ksg_marginal_count(
+    counter: &dyn MarginalCounter,
+    index: usize,
+    eps: f64,
+    ksg_type: KsgType,
+) -> usize {
+    if ksg_type == KsgType::Type1 {
+        if eps > 0.0 {
+            counter.count_within_at(index, eps, true).saturating_sub(1)
+        } else {
+            0
+        }
+    } else {
+        counter.count_within_at(index, eps, false)
+    }
+}
+
+fn marginal_counts(
+    counter: &dyn MarginalCounter,
+    n_samples: usize,
+    epsilons: &[f64],
+    ksg_type: KsgType,
+) -> Result<Vec<f64>, ExpfamError> {
+    if counter.sample_count() != n_samples || epsilons.len() != n_samples {
+        return Err(ExpfamError::IndexOutOfBounds {
+            row: n_samples,
+            column: 0,
+        });
+    }
+    #[cfg_attr(not(feature = "parallel"), allow(unused_labels))]
+    let counts: Vec<f64> = 'counts: {
+        #[cfg(feature = "parallel")]
+        if n_samples >= PARALLEL_MIN_QUERIES && rayon::current_num_threads() > 1 {
+            break 'counts chunked_map(
+                n_samples,
+                || (),
+                |_, i| ksg_marginal_count(counter, i, epsilons[i], ksg_type) as f64,
+            );
+        }
+        let mut counts = Vec::with_capacity(n_samples);
+        for (i, &eps) in epsilons.iter().enumerate() {
+            counts.push(ksg_marginal_count(counter, i, eps, ksg_type) as f64);
+        }
+        counts
+    };
+    Ok(counts)
+}
+
+fn ksg_mi_local(
+    variable_views: &[ArrayView2<'_, f64>],
+    rows: usize,
+    config: &KsgConfig,
+    metric: MinkowskiP,
+) -> Result<Array1<f64>, ExpfamError> {
+    let joint_plan = ColumnPlan::from_views(variable_views, rows);
+    let epsilons = joint_radii(&joint_plan, config.k, metric)?;
+
+    let mut marginal_counts_all = Vec::with_capacity(variable_views.len());
+    for view in variable_views {
+        let counter = build_marginal_counter(std::slice::from_ref(view), rows, metric)?;
+        marginal_counts_all.push(marginal_counts(
+            counter.as_ref(),
+            rows,
+            &epsilons,
+            config.ksg_type,
+        )?);
+    }
+
+    let ln_base = config.base.ln();
+    let inv_ln_base = 1.0 / ln_base;
+    let digamma_k = digamma(config.k as f64);
+    let inv_k = 1.0 / (config.k as f64);
+    let term_n = (variable_views.len() as f64 - 1.0) * digamma(rows as f64);
+
+    let mut local = Array1::zeros(rows);
+    for i in 0..rows {
+        if config.ksg_type == KsgType::Type1 {
+            let mut sum_psi_ni_plus_1 = 0.0;
+            for counts in &marginal_counts_all {
+                sum_psi_ni_plus_1 += digamma(counts[i] + 1.0);
+            }
+            local[i] = (digamma_k - sum_psi_ni_plus_1 + term_n) * inv_ln_base;
+        } else {
+            let mut sum_psi_ni = 0.0;
+            for counts in &marginal_counts_all {
+                sum_psi_ni += digamma(counts[i]);
+            }
+            local[i] = (digamma_k - inv_k - sum_psi_ni + term_n) * inv_ln_base;
+        }
+    }
+    Ok(local)
+}
+
+fn ksg_cmi_local(
+    x_view: ArrayView2<'_, f64>,
+    y_view: ArrayView2<'_, f64>,
+    condition_views: &[ArrayView2<'_, f64>],
+    rows: usize,
+    config: &KsgConfig,
+    metric: MinkowskiP,
+) -> Result<Array1<f64>, ExpfamError> {
+    let mut joint_views = Vec::with_capacity(2 + condition_views.len());
+    joint_views.push(x_view);
+    joint_views.push(y_view);
+    joint_views.extend_from_slice(condition_views);
+    let joint_plan = ColumnPlan::from_views(&joint_views, rows);
+    let epsilons = joint_radii(&joint_plan, config.k, metric)?;
+
+    let mut xz_views = Vec::with_capacity(1 + condition_views.len());
+    xz_views.push(x_view);
+    xz_views.extend_from_slice(condition_views);
+    let mut yz_views = Vec::with_capacity(1 + condition_views.len());
+    yz_views.push(y_view);
+    yz_views.extend_from_slice(condition_views);
+
+    let xz_counter = build_marginal_counter(&xz_views, rows, metric)?;
+    let yz_counter = build_marginal_counter(&yz_views, rows, metric)?;
+    let z_counter = build_marginal_counter(condition_views, rows, metric)?;
+    let count_xz = marginal_counts(xz_counter.as_ref(), rows, &epsilons, config.ksg_type)?;
+    let count_yz = marginal_counts(yz_counter.as_ref(), rows, &epsilons, config.ksg_type)?;
+    let count_z = marginal_counts(z_counter.as_ref(), rows, &epsilons, config.ksg_type)?;
+
+    let ln_base = config.base.ln();
+    let inv_ln_base = 1.0 / ln_base;
+    let digamma_k = digamma(config.k as f64);
+    let inv_k = 1.0 / (config.k as f64);
+
+    let mut local = Array1::zeros(rows);
+    for i in 0..rows {
+        let (cxz, cyz, cz) = (count_xz[i], count_yz[i], count_z[i]);
+        if config.ksg_type == KsgType::Type1 {
+            local[i] = (digamma_k + digamma(cz + 1.0) - digamma(cxz + 1.0) - digamma(cyz + 1.0))
+                * inv_ln_base;
+        } else {
+            local[i] =
+                (digamma_k - inv_k + digamma(cz) - digamma(cxz) - digamma(cyz)) * inv_ln_base;
+        }
+    }
+    Ok(local)
+}
+
+fn measure_result_from_local(local: Array1<f64>, output: OutputRequest) -> MeasureResult {
+    let global = local.mean().unwrap_or(0.0);
+    match output {
+        OutputRequest::GlobalOnly => MeasureResult {
+            global,
+            local: None,
+        },
+        OutputRequest::LocalAndGlobal => MeasureResult {
+            global,
+            local: Some(local),
+        },
     }
 }
 
@@ -1554,6 +2088,306 @@ pub fn tsallis_cross_entropy(
     )
 }
 
+/// KSG mutual information over one or more variable blocks.
+///
+/// Each block is one variable and may contain several columns; all blocks are
+/// concatenated in order into the joint density space. The generalized KSG
+/// formula matches the core 2..=6 variable estimators and extends to arbitrary
+/// variable counts as long as the combined joint dimension is at most
+/// [`MAX_DIMENSION`]. Local values follow the core KSG convention (base-scaled
+/// per-sample values in row order) and the global value is their mean.
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, fewer than
+/// two or empty blocks, mismatched rows, non-finite values, combined dimensions
+/// above [`MAX_DIMENSION`], invalid `k` sample bounds, or invalid noise.
+pub fn ksg_mi(
+    variables: &[ArrayView2<'_, f64>],
+    config: &KsgConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let validated = validate_blocks(variables, 2)?;
+    validate_self_k(config.k, validated.rows)?;
+    let metric = validate_metric(config.metric)?;
+    let rows = validated.rows;
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let owned = noise.apply_to_blocks(variables)?;
+            let views: Vec<ArrayView2<'_, f64>> = owned.iter().map(|block| block.view()).collect();
+            run_worker_policy(workers, || {
+                let local = ksg_mi_local(&views, rows, config, metric)?;
+                Ok(measure_result_from_local(local, output))
+            })
+        }
+        None => run_worker_policy(workers, || {
+            let local = ksg_mi_local(variables, rows, config, metric)?;
+            Ok(measure_result_from_local(local, output))
+        }),
+    }
+}
+
+/// KSG conditional mutual information `I(X; Y | Z)` over two data variable
+/// blocks and one or more condition blocks.
+///
+/// `variables` must contain exactly two blocks (`X`, `Y`); `condition` blocks
+/// are concatenated in order into the conditioning space `Z`. Local values
+/// follow the core KSG CMI convention (base-scaled per-sample values in row
+/// order) and the global value is their mean.
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, a variable
+/// block count other than two, missing/empty condition blocks, mismatched rows,
+/// non-finite values, combined joint dimension above [`MAX_DIMENSION`], invalid
+/// `k` sample bounds, or invalid noise.
+pub fn ksg_cmi(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &KsgConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let validated = validate_cmi_layout(variables, condition)?;
+    validate_self_k(config.k, validated.rows)?;
+    let metric = validate_metric(config.metric)?;
+    let rows = validated.rows;
+    let x_view = variables[0];
+    let y_view = variables[1];
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let var_owned = noise.apply_to_blocks(variables)?;
+            let cond_owned = noise.apply_to_blocks(condition)?;
+            let var_views: Vec<ArrayView2<'_, f64>> =
+                var_owned.iter().map(|block| block.view()).collect();
+            let cond_views: Vec<ArrayView2<'_, f64>> =
+                cond_owned.iter().map(|block| block.view()).collect();
+            run_worker_policy(workers, || {
+                let local = ksg_cmi_local(
+                    var_views[0],
+                    var_views[1],
+                    &cond_views,
+                    rows,
+                    config,
+                    metric,
+                )?;
+                Ok(measure_result_from_local(local, output))
+            })
+        }
+        None => run_worker_policy(workers, || {
+            let local = ksg_cmi_local(x_view, y_view, condition, rows, config, metric)?;
+            Ok(measure_result_from_local(local, output))
+        }),
+    }
+}
+
+/// Rényi mutual information over two or more variable blocks (global only).
+///
+/// Uses the core entropy-summation formula `sum_j H_alpha(X_j) -
+/// H_alpha(X_1, ..., X_m)` generalized to arbitrary `>= 2` variable blocks
+/// (each combined density space must be at most [`MAX_DIMENSION`] columns).
+/// Local values are not implemented and [`OutputRequest::LocalAndGlobal`]
+/// returns [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, fewer than
+/// two or empty blocks, mismatched rows, non-finite values, dimensions above
+/// [`MAX_DIMENSION`], invalid `k` sample bounds, or unsupported local output.
+pub fn renyi_mi(
+    variables: &[ArrayView2<'_, f64>],
+    config: &RenyiConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let validated = validate_blocks(variables, 2)?;
+    validate_self_k(config.k, validated.rows)?;
+    if output == OutputRequest::LocalAndGlobal {
+        return Err(ExpfamError::LocalValuesUnsupported {
+            measure: "Renyi mutual information",
+        });
+    }
+    let mut marginal_sum = 0.0;
+    for view in variables {
+        let marginal = renyi_entropy(
+            std::slice::from_ref(view),
+            config,
+            OutputRequest::GlobalOnly,
+            workers,
+        )?;
+        marginal_sum += marginal.global;
+    }
+    let joint = renyi_entropy(variables, config, OutputRequest::GlobalOnly, workers)?;
+    Ok(MeasureResult {
+        global: marginal_sum - joint.global,
+        local: None,
+    })
+}
+
+/// Rényi conditional mutual information over two data variable blocks and one
+/// or more condition blocks (global only).
+///
+/// The conditioning blocks are concatenated in order into `Z`, and the result
+/// is `H_alpha(X, Z) + H_alpha(Y, Z) - H_alpha(X, Y, Z) - H_alpha(Z)`. Local
+/// values are not implemented and [`OutputRequest::LocalAndGlobal`] returns
+/// [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, a variable
+/// block count other than two, missing/empty condition blocks, mismatched rows,
+/// non-finite values, combined joint dimension above [`MAX_DIMENSION`], invalid
+/// `k` sample bounds, or unsupported local output.
+pub fn renyi_cmi(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &RenyiConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let validated = validate_cmi_layout(variables, condition)?;
+    validate_self_k(config.k, validated.rows)?;
+    if output == OutputRequest::LocalAndGlobal {
+        return Err(ExpfamError::LocalValuesUnsupported {
+            measure: "Renyi conditional mutual information",
+        });
+    }
+    let x_view = variables[0];
+    let y_view = variables[1];
+    let mut xz_views = Vec::with_capacity(1 + condition.len());
+    xz_views.push(x_view);
+    xz_views.extend_from_slice(condition);
+    let mut yz_views = Vec::with_capacity(1 + condition.len());
+    yz_views.push(y_view);
+    yz_views.extend_from_slice(condition);
+    let mut xyz_views = Vec::with_capacity(2 + condition.len());
+    xyz_views.push(x_view);
+    xyz_views.push(y_view);
+    xyz_views.extend_from_slice(condition);
+
+    let h_xz = renyi_entropy(&xz_views, config, OutputRequest::GlobalOnly, workers)?.global;
+    let h_yz = renyi_entropy(&yz_views, config, OutputRequest::GlobalOnly, workers)?.global;
+    let h_xyz = renyi_entropy(&xyz_views, config, OutputRequest::GlobalOnly, workers)?.global;
+    let h_z = renyi_entropy(condition, config, OutputRequest::GlobalOnly, workers)?.global;
+    Ok(MeasureResult {
+        global: h_xz + h_yz - h_xyz - h_z,
+        local: None,
+    })
+}
+
+/// Tsallis mutual information over two or more variable blocks (global only).
+///
+/// Uses the core entropy-summation formula `sum_j H_q(X_j) - H_q(X_1, ...,
+/// X_m)` generalized to arbitrary `>= 2` variable blocks (each combined density
+/// space must be at most [`MAX_DIMENSION`] columns). For `q != 1`, `base` is
+/// ignored and the natural base-independent value is returned, matching
+/// [`TsallisConfig`]. Local values are not implemented and
+/// [`OutputRequest::LocalAndGlobal`] returns
+/// [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, fewer than
+/// two or empty blocks, mismatched rows, non-finite values, dimensions above
+/// [`MAX_DIMENSION`], invalid `k` sample bounds, or unsupported local output.
+pub fn tsallis_mi(
+    variables: &[ArrayView2<'_, f64>],
+    config: &TsallisConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let validated = validate_blocks(variables, 2)?;
+    validate_self_k(config.k, validated.rows)?;
+    if output == OutputRequest::LocalAndGlobal {
+        return Err(ExpfamError::LocalValuesUnsupported {
+            measure: "Tsallis mutual information",
+        });
+    }
+    let mut marginal_sum = 0.0;
+    for view in variables {
+        let marginal = tsallis_entropy(
+            std::slice::from_ref(view),
+            config,
+            OutputRequest::GlobalOnly,
+            workers,
+        )?;
+        marginal_sum += marginal.global;
+    }
+    let joint = tsallis_entropy(variables, config, OutputRequest::GlobalOnly, workers)?;
+    Ok(MeasureResult {
+        global: marginal_sum - joint.global,
+        local: None,
+    })
+}
+
+/// Tsallis conditional mutual information over two data variable blocks and
+/// one or more condition blocks (global only).
+///
+/// The conditioning blocks are concatenated in order into `Z`, and the result
+/// is `H_q(X, Z) + H_q(Y, Z) - H_q(X, Y, Z) - H_q(Z)`. For `q != 1`, `base` is
+/// ignored and the natural base-independent value is returned, matching
+/// [`TsallisConfig`]. Local values are not implemented and
+/// [`OutputRequest::LocalAndGlobal`] returns
+/// [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, a variable
+/// block count other than two, missing/empty condition blocks, mismatched rows,
+/// non-finite values, combined joint dimension above [`MAX_DIMENSION`], invalid
+/// `k` sample bounds, or unsupported local output.
+pub fn tsallis_cmi(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &TsallisConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let validated = validate_cmi_layout(variables, condition)?;
+    validate_self_k(config.k, validated.rows)?;
+    if output == OutputRequest::LocalAndGlobal {
+        return Err(ExpfamError::LocalValuesUnsupported {
+            measure: "Tsallis conditional mutual information",
+        });
+    }
+    let x_view = variables[0];
+    let y_view = variables[1];
+    let mut xz_views = Vec::with_capacity(1 + condition.len());
+    xz_views.push(x_view);
+    xz_views.extend_from_slice(condition);
+    let mut yz_views = Vec::with_capacity(1 + condition.len());
+    yz_views.push(y_view);
+    yz_views.extend_from_slice(condition);
+    let mut xyz_views = Vec::with_capacity(2 + condition.len());
+    xyz_views.push(x_view);
+    xyz_views.push(y_view);
+    xyz_views.extend_from_slice(condition);
+
+    let h_xz = tsallis_entropy(&xz_views, config, OutputRequest::GlobalOnly, workers)?.global;
+    let h_yz = tsallis_entropy(&yz_views, config, OutputRequest::GlobalOnly, workers)?.global;
+    let h_xyz = tsallis_entropy(&xyz_views, config, OutputRequest::GlobalOnly, workers)?.global;
+    let h_z = tsallis_entropy(condition, config, OutputRequest::GlobalOnly, workers)?.global;
+    Ok(MeasureResult {
+        global: h_xz + h_yz - h_xyz - h_z,
+        local: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1605,6 +2439,48 @@ mod tests {
     }
 
     #[test]
+    fn ksg_config_defaults_validation_and_aliases() {
+        let config = KsgConfig::new(3).unwrap();
+        assert_eq!(config.k, 3);
+        assert_eq!(config.ksg_type, KsgType::Type1);
+        assert_eq!(config.base, std::f64::consts::E);
+        assert_eq!(config.metric, MinkowskiP::INF);
+        assert_eq!(config.noise, NoiseConfig::none());
+        assert!(!config.force_cpu);
+        assert_eq!(config, KsgMiConfig::new(3).unwrap());
+        assert_eq!(config, KsgCmiConfig::new(3).unwrap());
+        assert_eq!(RenyiMiConfig::new(3, 0.5).unwrap().k, 3);
+        assert_eq!(RenyiCmiConfig::new(3, 0.5).unwrap().k, 3);
+        assert_eq!(TsallisMiConfig::new(3, 0.5).unwrap().k, 3);
+        assert_eq!(TsallisCmiConfig::new(3, 0.5).unwrap().k, 3);
+
+        assert!(matches!(
+            KsgConfig::new(0),
+            Err(ExpfamError::InvalidK { k: 0 })
+        ));
+        assert!(matches!(
+            KsgConfig::new(2).unwrap().with_base(1.0),
+            Err(ExpfamError::InvalidBase { .. })
+        ));
+        assert!(matches!(
+            KsgConfig::new(2).unwrap().with_noise(-1.0, None),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
+        assert!(matches!(
+            KsgConfig::new(2).unwrap().with_minkowski_p(0.5),
+            Err(ExpfamError::InvalidMetric { .. })
+        ));
+        assert_eq!(
+            KsgConfig::new(2)
+                .unwrap()
+                .with_minkowski_p(f64::INFINITY)
+                .unwrap()
+                .metric,
+            MinkowskiP::INF
+        );
+    }
+
+    #[test]
     fn with_metric_canonicalizes_inf_and_rejects_corrupted_states() {
         let infinite = MinkowskiP::invalid_for_test(f64::INFINITY);
         assert_eq!(
@@ -1631,6 +2507,14 @@ mod tests {
                 .metric,
             MinkowskiP::INF
         );
+        assert_eq!(
+            KsgConfig::new(2)
+                .unwrap()
+                .with_metric(infinite)
+                .unwrap()
+                .metric,
+            MinkowskiP::INF
+        );
         for p in [f64::NAN, 0.0, 0.5, -1.0, f64::NEG_INFINITY] {
             let invalid = MinkowskiP::invalid_for_test(p);
             assert!(matches!(
@@ -1643,6 +2527,10 @@ mod tests {
             ));
             assert!(matches!(
                 TsallisConfig::new(2, 0.5).unwrap().with_metric(invalid),
+                Err(ExpfamError::InvalidMetric { .. })
+            ));
+            assert!(matches!(
+                KsgConfig::new(2).unwrap().with_metric(invalid),
                 Err(ExpfamError::InvalidMetric { .. })
             ));
         }
@@ -1697,6 +2585,37 @@ mod tests {
             ConstEngine::Kl(est) => assert!(!est.force_cpu),
             _ => panic!("expected KL space"),
         }
+    }
+
+    #[test]
+    fn mi_cmi_config_aliases_preserve_force_cpu_for_subengines() {
+        let data = ndarray::array![[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]];
+        let plan = ColumnPlan::from_views(&[data.view()], data.nrows());
+
+        let renyi_mi = RenyiMiConfig::new(2, 0.5).unwrap().with_force_cpu(true);
+        let renyi_cmi = RenyiCmiConfig::new(2, 0.5).unwrap().with_force_cpu(true);
+        for config in [&renyi_mi, &renyi_cmi] {
+            assert!(config.force_cpu);
+            let space = build_const_space::<2>(&plan, BuildSpec::Renyi(config)).unwrap();
+            match &space.engine {
+                ConstEngine::Renyi(est) => assert!(est.force_cpu),
+                _ => panic!("expected Renyi space"),
+            }
+        }
+
+        let tsallis_mi = TsallisMiConfig::new(2, 0.5).unwrap().with_force_cpu(true);
+        let tsallis_cmi = TsallisCmiConfig::new(2, 0.5).unwrap().with_force_cpu(true);
+        for config in [&tsallis_mi, &tsallis_cmi] {
+            assert!(config.force_cpu);
+            let space = build_const_space::<2>(&plan, BuildSpec::Tsallis(config)).unwrap();
+            match &space.engine {
+                ConstEngine::Tsallis(est) => assert!(est.force_cpu),
+                _ => panic!("expected Tsallis space"),
+            }
+        }
+
+        assert!(KsgMiConfig::new(2).unwrap().with_force_cpu(true).force_cpu);
+        assert!(KsgCmiConfig::new(2).unwrap().with_force_cpu(true).force_cpu);
     }
 
     #[cfg(feature = "parallel")]

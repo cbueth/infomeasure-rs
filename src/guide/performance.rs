@@ -38,11 +38,11 @@
 //! $N \gtrsim 2000$ on an 8–12 core machine; the box kernel benefits mainly at
 //! larger $N$. The same partition covers KSG kNN queries (both the joint
 //! nearest-neighbour and the marginal counting phases), which is what moves
-//! KSG MI/CMI/TE/CTE on CPU-only machines. The KL/Rényi/Tsallis entropy and
-//! cross-entropy estimators currently evaluate their kNN queries serially even
-//! with `parallel`; the runtime expfam `WorkerPolicy` (feature
-//! `expfam-runtime`) is the foundation for future query-parallel KSG runtime
-//! paths.
+//! KSG MI/CMI/TE/CTE on CPU-only machines, including the runtime expfam
+//! `WorkerPolicy` paths (feature `expfam-runtime`) for KSG MI/CMI. The
+//! KL/Rényi/Tsallis entropy and cross-entropy estimators (and the
+//! Rényi/Tsallis MI/CMI entropy sub-estimators) currently evaluate their kNN
+//! queries serially even with `parallel`.
 //!
 //! > **They do not run on the same call.** When both features are enabled, the
 //! > existing GPU gate decides first: above the gate the work goes to wgpu, and

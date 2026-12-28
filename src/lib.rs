@@ -102,11 +102,12 @@
 //!   consumers do not compile the 32 const-generic runtime dispatch
 //!   monomorphizations; intended for language bindings and dynamic-dimension
 //!   callers.
-//! - `expfam-runtime`: Enable the runtime-dimensional exponential-family
-//!   entropy/cross-entropy API for KL, Rényi and Tsallis
-//!   (`estimators::approaches::expfam::runtime`), with structured errors,
-//!   validated configs, runtime Minkowski metrics and optional seeded KL noise.
-//!   Also off by default to avoid the 32 const-K dispatch monomorphizations.
+//! - `expfam-runtime`: Enable the runtime-dimensional exponential-family API
+//!   (`estimators::approaches::expfam::runtime`): KL entropy/cross-entropy;
+//!   Rényi/Tsallis entropy, cross-entropy, MI and CMI; KSG MI/CMI. Includes
+//!   structured errors, validated configs, runtime Minkowski metrics and
+//!   optional seeded KL/KSG noise. Off by default to avoid the 32 const-K
+//!   dispatch monomorphizations.
 //!
 //! `gpu` and `parallel` are opt-in and produce identical results to the plain
 //! CPU path; when both are enabled the GPU tier decides first and `parallel`

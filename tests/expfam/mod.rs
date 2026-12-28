@@ -18,5 +18,7 @@ mod renyi_python_parity;
 mod renyi_tsallis_core_parity;
 #[cfg(feature = "expfam-runtime")]
 mod runtime_api;
+#[cfg(feature = "expfam-runtime")]
+mod runtime_mi_cmi;
 mod tsallis_parity;
 mod tsallis_python_parity;

@@ -43,10 +43,13 @@
 //! ## Runtime-dimensional API
 //!
 //! With the off-by-default `expfam-runtime` feature, the `runtime` module
-//! exposes a fallible, runtime-dimensional API for KL, Rényi and Tsallis
-//! entropy and cross-entropy with arbitrary column blocks, runtime Minkowski
-//! metrics, validated configs, optional seeded KL noise, worker policies and
-//! `force_cpu` propagation.
+//! exposes a fallible, runtime-dimensional API with arbitrary column blocks,
+//! runtime Minkowski metrics, validated configs, optional seeded KL/KSG noise,
+//! worker policies and `force_cpu` propagation across:
+//! - KL: entropy/cross-entropy;
+//! - Rényi and Tsallis: entropy/cross-entropy/mutual information/conditional
+//!   mutual information;
+//! - KSG: mutual information/conditional mutual information.
 //!
 //! ## References
 //!
@@ -59,14 +62,16 @@ pub mod renyi;
 pub mod tsallis;
 pub mod utils;
 
-/// Runtime-dimensional expfam entropy/cross-entropy API (`expfam-runtime`).
+/// Runtime-dimensional expfam API (`expfam-runtime`).
 #[cfg(feature = "expfam-runtime")]
 pub mod runtime;
 #[cfg(feature = "expfam-runtime")]
 pub use runtime::{
-    ExpfamError, KlConfig, MAX_DIMENSION, MeasureResult, NoiseConfig, OutputRequest, RenyiConfig,
-    TsallisConfig, WorkerPolicy, kl_cross_entropy, kl_entropy, renyi_cross_entropy, renyi_entropy,
-    tsallis_cross_entropy, tsallis_entropy,
+    ExpfamError, KlConfig, KsgCmiConfig, KsgConfig, KsgMiConfig, MAX_DIMENSION, MeasureResult,
+    NoiseConfig, OutputRequest, RenyiCmiConfig, RenyiConfig, RenyiMiConfig, TsallisCmiConfig,
+    TsallisConfig, TsallisMiConfig, WorkerPolicy, kl_cross_entropy, kl_entropy, ksg_cmi, ksg_mi,
+    renyi_cmi, renyi_cross_entropy, renyi_entropy, renyi_mi, tsallis_cmi, tsallis_cross_entropy,
+    tsallis_entropy, tsallis_mi,
 };
 
 #[cfg(feature = "gpu")]
