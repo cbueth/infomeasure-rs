@@ -14,15 +14,16 @@
 
 - feat(expfam): add opt-in runtime entropy and cross-entropy API [[#137](https://codeberg.org/cbueth/infomeasure-rs/pulls/137)]
 
-### ⚡ Performance
-
-- perf(kernel): remove redundant Gaussian tree/whitening work and cover rank-reduced GPU parity [[#136](https://codeberg.org/cbueth/infomeasure-rs/pulls/136)]
-
 ### 📈 Enhancement
 
+- feat(expfam): add runtime TE/CTE API for KSG and Renyi/Tsallis [[#139](https://codeberg.org/cbueth/infomeasure-rs/pulls/139)]
 - feat(kernel): add runtime-dimensional kernel measure API [[#133](https://codeberg.org/cbueth/infomeasure-rs/pulls/133)]
 - fix(expfam): align Renyi/Tsallis/KL parity with Python [[#134](https://codeberg.org/cbueth/infomeasure-rs/pulls/134)]
 - feat(discrete): add borrowed and counts constructors [[#131](https://codeberg.org/cbueth/infomeasure-rs/pulls/131)]
+
+### ⚡ Performance
+
+- perf(kernel): remove redundant Gaussian tree/whitening work and cover rank-reduced GPU parity [[#136](https://codeberg.org/cbueth/infomeasure-rs/pulls/136)]
 
 ### 📚 Documentation
 
