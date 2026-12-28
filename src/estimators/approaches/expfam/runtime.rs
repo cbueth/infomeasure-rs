@@ -12,20 +12,24 @@
 //!
 //! - Kozachenko-Leonenko: [`kl_entropy`] (global and local) and
 //!   [`kl_cross_entropy`] (global only);
-//! - Rényi: [`renyi_entropy`], [`renyi_cross_entropy`], [`renyi_mi`] and
-//!   [`renyi_cmi`] (global only);
-//! - Tsallis: [`tsallis_entropy`], [`tsallis_cross_entropy`], [`tsallis_mi`]
-//!   and [`tsallis_cmi`] (global only);
-//! - KSG: [`ksg_mi`] and [`ksg_cmi`] (global and local).
+//! - Rényi: [`renyi_entropy`], [`renyi_cross_entropy`], [`renyi_mi`],
+//!   [`renyi_cmi`], [`renyi_te`] and [`renyi_cte`] (global only).
+//! - Tsallis: [`tsallis_entropy`], [`tsallis_cross_entropy`], [`tsallis_mi`],
+//!   [`tsallis_cmi`], [`tsallis_te`] and [`tsallis_cte`] (global only).
+//! - KSG: [`ksg_mi`], [`ksg_cmi`], [`ksg_te`] and [`ksg_cte`] (global and
+//!   local).
 //!
 //! Inputs are borrowed `ArrayView2<'_, f64>` blocks (rows = samples,
 //! columns = dimensions). A single view is a simple entropy/cross-entropy
 //! input; several views are concatenated in block order into one joint density
 //! space. MI and CMI take one block (or several blocks) per data variable and,
 //! for CMI, one or more condition blocks; all blocks must have the same row
-//! count. Each density space's runtime dimension `K = 1..=32` is dispatched
-//! **once** through the shared const-K match to a type-erased runtime handle,
-//! which reuses the existing const-generic estimators and formulas
+//! count. TE takes source and destination block slices (each concatenated in
+//! block order) and CTE additionally takes one or more condition blocks. See
+//! the embedding note below. Each density space's runtime dimension
+//! `K = 1..=32` is dispatched **once** through the shared const-K match to a
+//! type-erased runtime handle, which reuses the existing const-generic
+//! estimators and formulas
 //! ([`KozachenkoLeonenkoEntropy`](crate::estimators::approaches::expfam::kozachenko_leonenko::KozachenkoLeonenkoEntropy),
 //! [`RenyiEntropy`](crate::estimators::approaches::expfam::renyi::RenyiEntropy),
 //! [`TsallisEntropy`](crate::estimators::approaches::expfam::tsallis::TsallisEntropy),
@@ -40,21 +44,40 @@
 //! and their CMI takes two data variables and arbitrary condition blocks
 //! combined into one conditioning space.
 //!
+//! ## Transfer entropy embedding
+//!
+//! TE/CTE use runtime histories (`src_hist_len`, `dest_hist_len`,
+//! `cond_hist_len` for CTE) and `step_size` carried on the KSG/Rényi/Tsallis
+//! configs (all default `1`). Embedding fields are validated by the entry
+//! points that use them: TE validates `src_hist_len`, `dest_hist_len` and
+//! `step_size` and ignores `cond_hist_len`, CTE validates all four, and
+//! MI/CMI ignore all embedding fields. They match the core/Python
+//! `te_observations`/`cte_observations` convention: `max_delay =
+//! max(histories) * step_size`, base indices run from `max_delay` in
+//! `step_size` steps, columns are oldest-first within each variable, and the
+//! embedded sample count is `S = ceil((n - max_delay) / step_size)`. TE/CTE
+//! entry points receive already `prop_time`/offset-sliced source/destination
+//! (and condition) blocks. `prop_time` and offset handling remain
+//! Python-owned. The embedded joint space dimension (source past, destination
+//! future, destination past and, for CTE, condition past) is capped at
+//! [`MAX_DIMENSION`]. Local KSG TE/CTE values have length `S` in base-index
+//! order and their global value is their mean.
+//!
 //! ## Metrics, base scaling and values
 //!
 //! Metrics use the validated
 //! [`MinkowskiP`](crate::estimators::approaches::common_nd::metric::MinkowskiP)
 //! selector (`p = 1`, `2`, `3`,
 //! `+inf`, or any finite `p >= 1`). The defaults match the const-generic
-//! estimators: Chebyshev (`p = +inf`) for KL and KSG MI/CMI, Euclidean
+//! estimators: Chebyshev (`p = +inf`) for KL and KSG MI/CMI/TE/CTE, Euclidean
 //! (`p = 2`) for Rényi/Tsallis. Metrics other than `p = 2`/`+inf` always run on
 //! the CPU.
 //!
 //! For valid inputs and sample bounds, values follow the core/Python formulas
 //! exactly, including base scaling:
 //!
-//! - KL and KSG MI/CMI local/global values are divided by `ln(base)`; `base`
-//!   must be finite, positive and not `1`.
+//! - KL and KSG MI/CMI/TE/CTE local/global values are divided by `ln(base)`.
+//!   `base` must be finite, positive and not `1`.
 //! - Rényi values use `ln(base)` in every branch; `base` must be finite,
 //!   positive and not `1`.
 //! - Tsallis with `q == 1` is the Shannon branch and uses `ln(base)`; `base`
@@ -69,9 +92,10 @@
 //! or panic. Valid inputs retain the exact core/Python local conventions.
 //!
 //! Local values are returned in input row order for KL entropy and KSG
-//! MI/CMI; their global value is the mean of the local values. Rényi and
-//! Tsallis are global-only, and cross-entropy never returns locals; requesting
-//! unsupported locals returns [`ExpfamError::LocalValuesUnsupported`].
+//! MI/CMI (and in embedded base-index order of length `S` for KSG TE/CTE).
+//! Their global value is the mean of the local values. Rényi and Tsallis are
+//! global-only, and cross-entropy never returns locals. Requesting unsupported
+//! locals returns [`ExpfamError::LocalValuesUnsupported`].
 //!
 //! ## Noise policy (KL and KSG)
 //!
@@ -81,14 +105,16 @@
 //! When the level is positive, Gaussian noise is added once per input
 //! coordinate at measure entry — before concatenation/embedding and before any
 //! neighbor search, in variable-block order and then condition-block order for
-//! CMI — using a deterministic native RNG seeded from the optional scalar seed.
-//! A seeded call is reproducible bit-for-bit; without a seed a fresh system RNG
-//! is used. The const engines are built with zero noise internally so noise can
-//! never be applied twice. Rényi/Tsallis have no noise parameter, matching the
-//! Python surface.
-//!
-//! RNG sequences for native nonzero noise are intentionally not expected to
-//! match NumPy bit-for-bit; statistical parity remains Python-owned.
+//! CMI, and in source-block, destination-block, then condition-block order for
+//! TE/CTE — using a deterministic native RNG seeded from the optional scalar
+//! seed. A seeded call is reproducible bit-for-bit. Without a seed a fresh
+//! system RNG is used. The const engines are built with zero noise internally
+//! so noise can never be applied twice. The Rényi/Tsallis runtime entry points
+//! intentionally expose no native noise configuration (consistent with their
+//! C1a/C1b runtime API): Python exposes `noise_level` and pre-generates noise
+//! before passing data, so bindings pass already-noised data with zero native
+//! noise. Native RNG sequences are not expected to match NumPy bit-for-bit.
+//! Statistical parity remains Python-owned.
 //!
 //! ## Validation and errors
 //!
@@ -104,21 +130,23 @@
 //!
 //! `force_cpu` is propagated to every estimator in a density space (and to
 //! both P and Q in cross-entropy and to every entropy sub-estimator of
-//! Rényi/Tsallis MI/CMI), preserving the existing GPU size/dimension gates and
-//! metric eligibility (`p = 2` or `+inf` only). The KSG MI/CMI core path has no
-//! dense GPU tier (matching the const-generic KSG estimators), so `force_cpu`
-//! is accepted for interface consistency and does not change those results.
-//! [`WorkerPolicy`] mirrors the kernel runtime API: `Default` uses the global
-//! environment, `Serial` installs a cached single-thread scoped pool, and
-//! `Threads(n)` installs a cached `n`-thread scoped pool; feature-off builds
-//! run serially. KSG MI/CMI use the same query-parallel joint-radius and
-//! marginal-counting loops as the const-generic KSG paths when `parallel` is
-//! enabled; the KL/Rényi/Tsallis entropy/cross paths (and Rényi/Tsallis MI/CMI
-//! entropy sub-estimators) still execute their kNN queries serially.
+//! Rényi/Tsallis MI/CMI/TE/CTE), preserving the existing GPU size/dimension
+//! gates and metric eligibility (`p = 2` or `+inf` only). The KSG
+//! MI/CMI/TE/CTE core path has no dense GPU tier (matching the const-generic
+//! KSG estimators), so `force_cpu` is accepted for interface consistency and
+//! does not change those results. [`WorkerPolicy`] mirrors the kernel runtime
+//! API: `Default` uses the global environment, `Serial` installs a cached
+//! single-thread scoped pool, and `Threads(n)` installs a cached `n`-thread
+//! scoped pool. Feature-off builds run serially. KSG MI/CMI/TE/CTE use the same
+//! query-parallel joint-radius and marginal-counting loops as the const-generic
+//! KSG paths when `parallel` is enabled. The KL/Rényi/Tsallis entropy/cross
+//! paths (and Rényi/Tsallis MI/CMI/TE/CTE entropy sub-estimators) still
+//! execute their kNN queries serially.
 //!
-//! TE/CTE embedding and KSG/Rényi/Tsallis TE/CTE entry points are intentionally
-//! left to later slices; the shared column-plan, validation, worker and error
-//! types here are the foundation for them.
+//! TE/CTE embedding and KSG/Rényi/Tsallis TE/CTE entry points build on the
+//! same shared column-plan, validation, worker and error types. Embedding
+//! materialises the oldest-first history/future arrays before the embedded
+//! spaces use the same generalized KSG CMI or Rényi/Tsallis CMI engines.
 //!
 //! Performance note: CMI currently evaluates its entropy spaces / marginal
 //! counting passes separately (Rényi/Tsallis four entropy sub-estimates, KSG
@@ -148,7 +176,8 @@ use std::any::Any;
 pub const MAX_DIMENSION: usize = 32;
 
 /// Requested output shape for runtime measures (entropy, cross-entropy,
-/// mutual information and conditional mutual information).
+/// mutual/conditional mutual information and transfer/conditional transfer
+/// entropy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputRequest {
     /// Compute only the global value; do not allocate a local result array.
@@ -335,6 +364,26 @@ pub enum ExpfamError {
         /// Human-readable measure name.
         measure: &'static str,
     },
+    /// A history length must be at least 1.
+    InvalidHistory {
+        /// Name of the offending history field.
+        field: &'static str,
+        /// Rejected length.
+        length: usize,
+    },
+    /// An embedding step size must be at least 1.
+    InvalidStepSize {
+        /// Rejected step size.
+        step_size: usize,
+    },
+    /// The requested embedding's maximum delay is not smaller than the data
+    /// length, yielding no valid observation rows.
+    MaxDelayExceedsData {
+        /// `max(histories) * step_size`.
+        max_delay: usize,
+        /// Available input rows.
+        n_samples: usize,
+    },
     /// A runtime configuration combination is invalid.
     InvalidConfig {
         /// Description of the invalid combination.
@@ -421,6 +470,19 @@ impl fmt::Display for ExpfamError {
             Self::LocalValuesUnsupported { measure } => {
                 write!(f, "local values are not supported for {measure}")
             }
+            Self::InvalidHistory { field, length } => {
+                write!(f, "{field} must be at least 1, got {length}")
+            }
+            Self::InvalidStepSize { step_size } => {
+                write!(f, "step_size must be at least 1, got {step_size}")
+            }
+            Self::MaxDelayExceedsData {
+                max_delay,
+                n_samples,
+            } => write!(
+                f,
+                "embedding max_delay {max_delay} must be smaller than the number of input rows {n_samples}"
+            ),
             Self::InvalidConfig { detail } => {
                 write!(f, "invalid expfam runtime configuration: {detail}")
             }
@@ -501,10 +563,11 @@ impl NoiseConfig {
     }
 }
 
-/// Validated configuration for KSG mutual information runtime measures.
+/// Validated configuration for KSG MI/CMI/TE/CTE runtime measures.
 ///
-/// Shared by [`ksg_mi`] and [`ksg_cmi`]; the [`KsgMiConfig`] and
-/// [`KsgCmiConfig`] aliases name the measure-specific configs.
+/// Shared by [`ksg_mi`], [`ksg_cmi`], [`ksg_te`] and [`ksg_cte`]. The
+/// measure-specific aliases ([`KsgMiConfig`], [`KsgCmiConfig`],
+/// [`KsgTeConfig`], [`KsgCteConfig`]) name the same type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KsgConfig {
     /// Neighbor order (`>= 1`; self-queries require `k < N`).
@@ -518,14 +581,26 @@ pub struct KsgConfig {
     pub metric: MinkowskiP,
     /// Native noise configuration (default zero).
     pub noise: NoiseConfig,
-    /// Bypass any GPU kNN tier. KSG MI/CMI currently have no GPU tier, so this
-    /// is accepted for interface consistency and propagation.
+    /// Bypass any GPU kNN tier. KSG MI/CMI/TE/CTE currently have no GPU tier,
+    /// so this is accepted for interface consistency and propagation.
     pub force_cpu: bool,
+    /// Source history length for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub src_hist_len: usize,
+    /// Destination history length for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub dest_hist_len: usize,
+    /// Conditioning history length for CTE (`>= 1` when used, default `1`,
+    /// ignored by TE and MI/CMI).
+    pub cond_hist_len: usize,
+    /// Embedding step size for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub step_size: usize,
 }
 
 impl KsgConfig {
     /// Create a validated KSG configuration with core defaults (`Type1`,
-    /// natural log, Chebyshev metric, zero noise).
+    /// natural log, Chebyshev metric, zero noise, unit histories/step).
     ///
     /// # Errors
     ///
@@ -538,6 +613,10 @@ impl KsgConfig {
             metric: MinkowskiP::INF,
             noise: NoiseConfig::none(),
             force_cpu: false,
+            src_hist_len: 1,
+            dest_hist_len: 1,
+            cond_hist_len: 1,
+            step_size: 1,
         };
         config.validate()?;
         Ok(config)
@@ -612,7 +691,35 @@ impl KsgConfig {
         self
     }
 
-    /// Validate all configuration fields.
+    /// Set runtime TE/CTE embedding parameters (histories and step size).
+    ///
+    /// Embedding values are validated by the TE/CTE entry points according to
+    /// the fields each measure uses: TE ignores `cond_hist_len`, CTE validates
+    /// all histories and `step_size`, and MI/CMI ignore all embedding fields.
+    /// This builder only re-validates the existing core configuration fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured error if the existing core configuration is
+    /// invalid (for example `k`, `alpha`/`q` when present, `base`, metric or
+    /// noise where applicable, with `base` ignored for Tsallis `q != 1`).
+    pub fn with_embedding(
+        mut self,
+        src_hist_len: usize,
+        dest_hist_len: usize,
+        cond_hist_len: usize,
+        step_size: usize,
+    ) -> Result<Self, ExpfamError> {
+        self.src_hist_len = src_hist_len;
+        self.dest_hist_len = dest_hist_len;
+        self.cond_hist_len = cond_hist_len;
+        self.step_size = step_size;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate the core configuration fields (embedding fields are validated
+    /// by the TE/CTE entry points and ignored by MI/CMI).
     ///
     /// # Errors
     ///
@@ -632,6 +739,13 @@ pub type KsgMiConfig = KsgConfig;
 /// Alias for the KSG conditional mutual information configuration
 /// ([`KsgConfig`]).
 pub type KsgCmiConfig = KsgConfig;
+
+/// Alias for the KSG transfer entropy configuration ([`KsgConfig`]).
+pub type KsgTeConfig = KsgConfig;
+
+/// Alias for the KSG conditional transfer entropy configuration
+/// ([`KsgConfig`]).
+pub type KsgCteConfig = KsgConfig;
 
 /// Validated configuration for Kozachenko-Leonenko runtime measures.
 #[derive(Clone, Debug, PartialEq)]
@@ -755,6 +869,10 @@ impl KlConfig {
 }
 
 /// Validated configuration for Rényi runtime measures.
+///
+/// Shared by entropy/cross-entropy, MI/CMI and TE/CTE entry points. The
+/// measure-specific aliases ([`RenyiMiConfig`], [`RenyiCmiConfig`],
+/// [`RenyiTeConfig`], [`RenyiCteConfig`]) name the same type.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenyiConfig {
     /// Neighbor order (`>= 1`).
@@ -767,11 +885,23 @@ pub struct RenyiConfig {
     pub metric: MinkowskiP,
     /// Bypass the GPU kNN tier even when the `gpu` feature is enabled.
     pub force_cpu: bool,
+    /// Source history length for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub src_hist_len: usize,
+    /// Destination history length for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub dest_hist_len: usize,
+    /// Conditioning history length for CTE (`>= 1` when used, default `1`,
+    /// ignored by TE and MI/CMI).
+    pub cond_hist_len: usize,
+    /// Embedding step size for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub step_size: usize,
 }
 
 impl RenyiConfig {
     /// Create a validated Rényi configuration with core defaults (natural log,
-    /// Euclidean metric, GPU eligible).
+    /// Euclidean metric, GPU eligible, unit histories/step).
     ///
     /// # Errors
     ///
@@ -784,6 +914,10 @@ impl RenyiConfig {
             base: std::f64::consts::E,
             metric: MinkowskiP::TWO,
             force_cpu: false,
+            src_hist_len: 1,
+            dest_hist_len: 1,
+            cond_hist_len: 1,
+            step_size: 1,
         };
         config.validate()?;
         Ok(config)
@@ -831,7 +965,35 @@ impl RenyiConfig {
         self
     }
 
-    /// Validate all configuration fields.
+    /// Set runtime TE/CTE embedding parameters (histories and step size).
+    ///
+    /// Embedding values are validated by the TE/CTE entry points according to
+    /// the fields each measure uses: TE ignores `cond_hist_len`, CTE validates
+    /// all histories and `step_size`, and MI/CMI ignore all embedding fields.
+    /// This builder only re-validates the existing core configuration fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured error if the existing core configuration is
+    /// invalid (for example `k`, `alpha`/`q` when present, `base`, metric or
+    /// noise where applicable, with `base` ignored for Tsallis `q != 1`).
+    pub fn with_embedding(
+        mut self,
+        src_hist_len: usize,
+        dest_hist_len: usize,
+        cond_hist_len: usize,
+        step_size: usize,
+    ) -> Result<Self, ExpfamError> {
+        self.src_hist_len = src_hist_len;
+        self.dest_hist_len = dest_hist_len;
+        self.cond_hist_len = cond_hist_len;
+        self.step_size = step_size;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate the core configuration fields (embedding fields are validated
+    /// by the TE/CTE entry points and ignored by MI/CMI).
     ///
     /// # Errors
     ///
@@ -852,9 +1014,19 @@ pub type RenyiMiConfig = RenyiConfig;
 /// ([`RenyiConfig`]).
 pub type RenyiCmiConfig = RenyiConfig;
 
+/// Alias for the Rényi transfer entropy configuration ([`RenyiConfig`]).
+pub type RenyiTeConfig = RenyiConfig;
+
+/// Alias for the Rényi conditional transfer entropy configuration
+/// ([`RenyiConfig`]).
+pub type RenyiCteConfig = RenyiConfig;
+
 /// Validated configuration for Tsallis runtime measures.
 ///
-/// For `q != 1`, `base` is ignored and not validated (matching the core/Python
+/// Shared by entropy/cross-entropy, MI/CMI and TE/CTE entry points. The
+/// measure-specific aliases ([`TsallisMiConfig`], [`TsallisCmiConfig`],
+/// [`TsallisTeConfig`], [`TsallisCteConfig`]) name the same type. For `q != 1`,
+/// `base` is ignored and not validated (matching the core/Python
 /// branch rule). For `q == 1`, the Shannon branch uses `ln(base)` and requires
 /// a finite, positive base different from `1`.
 #[derive(Clone, Debug, PartialEq)]
@@ -869,11 +1041,23 @@ pub struct TsallisConfig {
     pub metric: MinkowskiP,
     /// Bypass the GPU kNN tier even when the `gpu` feature is enabled.
     pub force_cpu: bool,
+    /// Source history length for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub src_hist_len: usize,
+    /// Destination history length for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub dest_hist_len: usize,
+    /// Conditioning history length for CTE (`>= 1` when used, default `1`,
+    /// ignored by TE and MI/CMI).
+    pub cond_hist_len: usize,
+    /// Embedding step size for TE/CTE (`>= 1` when used, default `1`,
+    /// ignored by MI/CMI).
+    pub step_size: usize,
 }
 
 impl TsallisConfig {
     /// Create a validated Tsallis configuration with core defaults (natural
-    /// log, Euclidean metric, GPU eligible).
+    /// log, Euclidean metric, GPU eligible, unit histories/step).
     ///
     /// # Errors
     ///
@@ -886,6 +1070,10 @@ impl TsallisConfig {
             base: std::f64::consts::E,
             metric: MinkowskiP::TWO,
             force_cpu: false,
+            src_hist_len: 1,
+            dest_hist_len: 1,
+            cond_hist_len: 1,
+            step_size: 1,
         };
         config.validate()?;
         Ok(config)
@@ -936,7 +1124,36 @@ impl TsallisConfig {
         self
     }
 
-    /// Validate all configuration fields, with branch-dependent base checking.
+    /// Set runtime TE/CTE embedding parameters (histories and step size).
+    ///
+    /// Embedding values are validated by the TE/CTE entry points according to
+    /// the fields each measure uses: TE ignores `cond_hist_len`, CTE validates
+    /// all histories and `step_size`, and MI/CMI ignore all embedding fields.
+    /// This builder only re-validates the existing core configuration fields.
+    ///
+    /// # Errors
+    ///
+    /// Returns a structured error if the existing core configuration is
+    /// invalid (for example `k`, `alpha`/`q` when present, `base`, metric or
+    /// noise where applicable, with `base` ignored for Tsallis `q != 1`).
+    pub fn with_embedding(
+        mut self,
+        src_hist_len: usize,
+        dest_hist_len: usize,
+        cond_hist_len: usize,
+        step_size: usize,
+    ) -> Result<Self, ExpfamError> {
+        self.src_hist_len = src_hist_len;
+        self.dest_hist_len = dest_hist_len;
+        self.cond_hist_len = cond_hist_len;
+        self.step_size = step_size;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Validate the core configuration fields, with branch-dependent base
+    /// checking (embedding fields are validated by the TE/CTE entry points and
+    /// ignored by MI/CMI).
     ///
     /// # Errors
     ///
@@ -959,6 +1176,13 @@ pub type TsallisMiConfig = TsallisConfig;
 /// Alias for the Tsallis conditional mutual information configuration
 /// ([`TsallisConfig`]).
 pub type TsallisCmiConfig = TsallisConfig;
+
+/// Alias for the Tsallis transfer entropy configuration ([`TsallisConfig`]).
+pub type TsallisTeConfig = TsallisConfig;
+
+/// Alias for the Tsallis conditional transfer entropy configuration
+/// ([`TsallisConfig`]).
+pub type TsallisCteConfig = TsallisConfig;
 
 fn validate_k(k: usize) -> Result<(), ExpfamError> {
     if k == 0 {
@@ -993,6 +1217,30 @@ fn validate_metric(metric: MinkowskiP) -> Result<MinkowskiP, ExpfamError> {
     MinkowskiP::try_new(p).map_err(|_| ExpfamError::InvalidMetric { p })
 }
 
+fn validate_embedding(
+    src_hist_len: usize,
+    dest_hist_len: usize,
+    cond_hist_len: Option<usize>,
+    step_size: usize,
+) -> Result<(), ExpfamError> {
+    let histories = [
+        ("src_hist_len", Some(src_hist_len)),
+        ("dest_hist_len", Some(dest_hist_len)),
+        ("cond_hist_len", cond_hist_len),
+    ];
+    for (field, length) in histories {
+        if let Some(length) = length
+            && length == 0
+        {
+            return Err(ExpfamError::InvalidHistory { field, length });
+        }
+    }
+    if step_size == 0 {
+        return Err(ExpfamError::InvalidStepSize { step_size });
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Borrowed column plans and input validation
 // ---------------------------------------------------------------------------
@@ -1024,6 +1272,17 @@ impl<'a> ColumnPlan<'a> {
 
     fn ncols(&self) -> usize {
         self.columns.len()
+    }
+
+    fn get(&self, row: usize, col: usize) -> Result<f64, ExpfamError> {
+        let column = self
+            .columns
+            .get(col)
+            .ok_or(ExpfamError::IndexOutOfBounds { row, column: col })?;
+        if row >= column.view.nrows() || column.col >= column.view.ncols() {
+            return Err(ExpfamError::IndexOutOfBounds { row, column: col });
+        }
+        Ok(column.view[[row, column.col]])
     }
 
     fn build_points<const K: usize>(&self) -> Result<Vec<[f64; K]>, ExpfamError> {
@@ -1262,6 +1521,251 @@ impl NoiseRng {
             out.push(noisy);
         }
         Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime TE/CTE embedding (oldest-first, matching Python/core slicing)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct EmbeddingParams {
+    src_hist_len: usize,
+    dest_hist_len: usize,
+    cond_hist_len: usize,
+    step_size: usize,
+}
+
+struct ValidatedTeLayout {
+    rows: usize,
+    src_cols: usize,
+    dest_cols: usize,
+    cond_cols: usize,
+    max_delay: usize,
+    embedded_rows: usize,
+    total_dim: usize,
+}
+
+fn validate_te_layout(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    condition: Option<&[ArrayView2<'_, f64>]>,
+    embedding: EmbeddingParams,
+) -> Result<ValidatedTeLayout, ExpfamError> {
+    validate_embedding(
+        embedding.src_hist_len,
+        embedding.dest_hist_len,
+        condition.map(|_| embedding.cond_hist_len),
+        embedding.step_size,
+    )?;
+    if let Some(condition) = condition {
+        validate_condition_blocks(condition, 1)?;
+    }
+    let src = validate_blocks_unbounded(source, 1)?;
+    let dst = validate_blocks_unbounded(dest, 1)?;
+    if src.rows != dst.rows {
+        return Err(ExpfamError::RowCountMismatch {
+            expected: src.rows,
+            actual: dst.rows,
+        });
+    }
+    let cond = match condition {
+        Some(condition) => {
+            let cond = validate_blocks_unbounded(condition, 1)?;
+            if src.rows != cond.rows {
+                return Err(ExpfamError::RowCountMismatch {
+                    expected: src.rows,
+                    actual: cond.rows,
+                });
+            }
+            Some(cond)
+        }
+        None => None,
+    };
+    let cond_cols = cond.as_ref().map_or(0, |valid| valid.cols);
+    let rows = src.rows;
+    let max_hist = if cond.is_some() {
+        embedding
+            .src_hist_len
+            .max(embedding.dest_hist_len)
+            .max(embedding.cond_hist_len)
+    } else {
+        embedding.src_hist_len.max(embedding.dest_hist_len)
+    };
+    let max_delay = max_hist
+        .checked_mul(embedding.step_size)
+        .ok_or(ExpfamError::DimensionOverflow)?;
+
+    let src_dim = src
+        .cols
+        .checked_mul(embedding.src_hist_len)
+        .ok_or(ExpfamError::DimensionOverflow)?;
+    let dest_hist_dim = dst
+        .cols
+        .checked_mul(embedding.dest_hist_len)
+        .ok_or(ExpfamError::DimensionOverflow)?;
+    let dest_dim = dest_hist_dim
+        .checked_add(dst.cols)
+        .ok_or(ExpfamError::DimensionOverflow)?;
+    let cond_dim = match cond {
+        Some(_) => cond_cols
+            .checked_mul(embedding.cond_hist_len)
+            .ok_or(ExpfamError::DimensionOverflow)?,
+        None => 0,
+    };
+    let total_dim = src_dim
+        .checked_add(dest_dim)
+        .and_then(|dim| dim.checked_add(cond_dim))
+        .ok_or(ExpfamError::DimensionOverflow)?;
+    if total_dim > MAX_DIMENSION {
+        return Err(ExpfamError::UnsupportedDimension {
+            dimension: total_dim,
+        });
+    }
+    if max_delay >= rows {
+        return Err(ExpfamError::MaxDelayExceedsData {
+            max_delay,
+            n_samples: rows,
+        });
+    }
+    let embedded_rows = (rows - max_delay).div_ceil(embedding.step_size);
+    Ok(ValidatedTeLayout {
+        rows,
+        src_cols: src.cols,
+        dest_cols: dst.cols,
+        cond_cols,
+        max_delay,
+        embedded_rows,
+        total_dim,
+    })
+}
+
+struct EmbeddedObservations {
+    dest_future: Array2<f64>,
+    dest_history: Array2<f64>,
+    src_history: Array2<f64>,
+    cond_history: Option<Array2<f64>>,
+}
+
+fn copy_plan_row(
+    out: &mut Array2<f64>,
+    out_row: usize,
+    out_col_start: usize,
+    plan: &ColumnPlan<'_>,
+    input_row: usize,
+) -> Result<(), ExpfamError> {
+    for col in 0..plan.ncols() {
+        out[[out_row, out_col_start + col]] = plan.get(input_row, col)?;
+    }
+    Ok(())
+}
+
+fn embed_observations(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    condition: Option<&[ArrayView2<'_, f64>]>,
+    embedding: EmbeddingParams,
+    layout: &ValidatedTeLayout,
+) -> Result<EmbeddedObservations, ExpfamError> {
+    let src_plan = ColumnPlan::from_views(source, layout.rows);
+    let dest_plan = ColumnPlan::from_views(dest, layout.rows);
+    let cond_plan = condition.map(|views| ColumnPlan::from_views(views, layout.rows));
+    if src_plan.ncols() != layout.src_cols
+        || dest_plan.ncols() != layout.dest_cols
+        || cond_plan.as_ref().map_or(0, ColumnPlan::ncols) != layout.cond_cols
+    {
+        return Err(ExpfamError::DimensionMismatch {
+            expected: layout.total_dim,
+            actual: src_plan.ncols() + dest_plan.ncols(),
+        });
+    }
+
+    let rows = layout.embedded_rows;
+    let mut dest_future = Array2::zeros((rows, layout.dest_cols));
+    let mut dest_history = Array2::zeros((rows, layout.dest_cols * embedding.dest_hist_len));
+    let mut src_history = Array2::zeros((rows, layout.src_cols * embedding.src_hist_len));
+    let mut cond_history = cond_plan
+        .as_ref()
+        .map(|plan| Array2::zeros((rows, plan.ncols() * embedding.cond_hist_len)));
+
+    for (out_row, base_idx) in (layout.max_delay..layout.rows)
+        .step_by(embedding.step_size)
+        .enumerate()
+    {
+        copy_plan_row(&mut dest_future, out_row, 0, &dest_plan, base_idx)?;
+
+        for lag in 0..embedding.dest_hist_len {
+            let back = (embedding.dest_hist_len - lag) * embedding.step_size;
+            let input_row = base_idx
+                .checked_sub(back)
+                .ok_or(ExpfamError::IndexOutOfBounds {
+                    row: base_idx,
+                    column: lag,
+                })?;
+            copy_plan_row(
+                &mut dest_history,
+                out_row,
+                lag * layout.dest_cols,
+                &dest_plan,
+                input_row,
+            )?;
+        }
+        for lag in 0..embedding.src_hist_len {
+            let back = (embedding.src_hist_len - lag) * embedding.step_size;
+            let input_row = base_idx
+                .checked_sub(back)
+                .ok_or(ExpfamError::IndexOutOfBounds {
+                    row: base_idx,
+                    column: lag,
+                })?;
+            copy_plan_row(
+                &mut src_history,
+                out_row,
+                lag * layout.src_cols,
+                &src_plan,
+                input_row,
+            )?;
+        }
+        if let (Some(cond_plan), Some(cond_history)) = (&cond_plan, cond_history.as_mut()) {
+            for lag in 0..embedding.cond_hist_len {
+                let back = (embedding.cond_hist_len - lag) * embedding.step_size;
+                let input_row =
+                    base_idx
+                        .checked_sub(back)
+                        .ok_or(ExpfamError::IndexOutOfBounds {
+                            row: base_idx,
+                            column: lag,
+                        })?;
+                copy_plan_row(
+                    cond_history,
+                    out_row,
+                    lag * layout.cond_cols,
+                    cond_plan,
+                    input_row,
+                )?;
+            }
+        }
+    }
+
+    Ok(EmbeddedObservations {
+        dest_future,
+        dest_history,
+        src_history,
+        cond_history,
+    })
+}
+
+fn embedding_params(
+    src_hist_len: usize,
+    dest_hist_len: usize,
+    cond_hist_len: usize,
+    step_size: usize,
+) -> EmbeddingParams {
+    EmbeddingParams {
+        src_hist_len,
+        dest_hist_len,
+        cond_hist_len,
+        step_size,
     }
 }
 
@@ -2386,6 +2890,402 @@ pub fn tsallis_cmi(
         global: h_xz + h_yz - h_xyz - h_z,
         local: None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Runtime TE/CTE public measure entry points
+// ---------------------------------------------------------------------------
+
+fn embed_with_optional_noise(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    condition: Option<&[ArrayView2<'_, f64>]>,
+    embedding: EmbeddingParams,
+    layout: &ValidatedTeLayout,
+    noise: &mut Option<NoiseRng>,
+) -> Result<EmbeddedObservations, ExpfamError> {
+    match noise.as_mut() {
+        Some(noise) => {
+            // Apply native noise once at measure entry, before embedding, in
+            // source -> destination -> condition block and row/column order.
+            let src_owned = noise.apply_to_blocks(source)?;
+            let dst_owned = noise.apply_to_blocks(dest)?;
+            let src_views: Vec<ArrayView2<'_, f64>> =
+                src_owned.iter().map(|block| block.view()).collect();
+            let dst_views: Vec<ArrayView2<'_, f64>> =
+                dst_owned.iter().map(|block| block.view()).collect();
+            match condition {
+                Some(condition) => {
+                    let cond_owned = noise.apply_to_blocks(condition)?;
+                    let cond_views: Vec<ArrayView2<'_, f64>> =
+                        cond_owned.iter().map(|block| block.view()).collect();
+                    embed_observations(&src_views, &dst_views, Some(&cond_views), embedding, layout)
+                }
+                None => embed_observations(&src_views, &dst_views, None, embedding, layout),
+            }
+        }
+        None => embed_observations(source, dest, condition, embedding, layout),
+    }
+}
+
+fn ksg_without_native_noise(config: &KsgConfig) -> KsgConfig {
+    let mut clean = config.clone();
+    clean.noise = NoiseConfig::none();
+    clean
+}
+
+fn rejected_local_values(measure: &'static str, output: OutputRequest) -> Result<(), ExpfamError> {
+    match output {
+        OutputRequest::GlobalOnly => Ok(()),
+        OutputRequest::LocalAndGlobal => Err(ExpfamError::LocalValuesUnsupported { measure }),
+    }
+}
+
+/// KSG transfer entropy `T_{X -> Y}` over source and destination variable
+/// blocks with runtime histories and step size.
+///
+/// Each source/destination slice contains one or more blocks concatenated in
+/// block order into that variable's columns. The runtime embedding matches the
+/// core/Python oldest-first `te_observations` convention: `max_delay =
+/// max(src_hist_len, dest_hist_len) * step_size`, base indices run from
+/// `max_delay` in `step_size` steps, and the local output has
+/// `S = ceil((n - max_delay) / step_size)` entries in base-index order. The
+/// estimate equals the conditional mutual information `I(X_past; Y_future |
+/// Y_past)` with the same KSG formula, type, metric, base and noise contract as
+/// [`ksg_cmi`].
+///
+/// Native noise (when enabled) is applied once at measure entry before
+/// embedding, in source-block order and then destination-block order. The
+/// embedded estimator itself runs with zero noise.
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, missing or
+/// empty blocks, mismatched rows, non-finite values, invalid histories/step,
+/// dimensions above [`MAX_DIMENSION`] in the embedded joint space, a maximum
+/// delay not smaller than the row count, or invalid `k` sample bounds in the
+/// embedded sample count.
+pub fn ksg_te(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    config: &KsgConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let embedding = embedding_params(
+        config.src_hist_len,
+        config.dest_hist_len,
+        config.cond_hist_len,
+        config.step_size,
+    );
+    let layout = validate_te_layout(source, dest, None, embedding)?;
+    validate_self_k(config.k, layout.embedded_rows)?;
+    validate_metric(config.metric)?;
+    let mut noise = NoiseRng::new(&config.noise)?;
+    let embedded = embed_with_optional_noise(source, dest, None, embedding, &layout, &mut noise)?;
+    let variables = [embedded.src_history.view(), embedded.dest_future.view()];
+    let condition = [embedded.dest_history.view()];
+    let clean = ksg_without_native_noise(config);
+    ksg_cmi(&variables, &condition, &clean, output, workers)
+}
+
+/// KSG conditional transfer entropy `T_{X -> Y | Z}` over source,
+/// destination and condition variable blocks with runtime histories and step
+/// size.
+///
+/// The condition slice must contain at least one non-empty block and is
+/// concatenated in block order into the conditioning space. `max_delay =
+/// max(src_hist_len, dest_hist_len, cond_hist_len) * step_size`. The runtime
+/// embedding matches the core/Python oldest-first `cte_observations`
+/// convention, and the estimate equals `I(X_past; Y_future | Y_past, Z_past)`
+/// with the same KSG formula, type, metric, base and noise contract as
+/// [`ksg_cmi`].
+///
+/// Native noise (when enabled) is applied once at measure entry before
+/// embedding, in source-block, destination-block, then condition-block order.
+/// The embedded estimator itself runs with zero noise.
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, missing or
+/// empty blocks (including missing condition blocks), mismatched rows,
+/// non-finite values, invalid histories/step, dimensions above
+/// [`MAX_DIMENSION`] in the embedded joint space, a maximum delay not smaller
+/// than the row count, or invalid `k` sample bounds in the embedded sample
+/// count.
+pub fn ksg_cte(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &KsgConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let embedding = embedding_params(
+        config.src_hist_len,
+        config.dest_hist_len,
+        config.cond_hist_len,
+        config.step_size,
+    );
+    let layout = validate_te_layout(source, dest, Some(condition), embedding)?;
+    validate_self_k(config.k, layout.embedded_rows)?;
+    validate_metric(config.metric)?;
+    let mut noise = NoiseRng::new(&config.noise)?;
+    let embedded = embed_with_optional_noise(
+        source,
+        dest,
+        Some(condition),
+        embedding,
+        &layout,
+        &mut noise,
+    )?;
+    let cond_embedded =
+        embedded
+            .cond_history
+            .as_ref()
+            .ok_or_else(|| ExpfamError::InvalidConfig {
+                detail: "conditional transfer entropy is missing its condition embedding"
+                    .to_string(),
+            })?;
+    let variables = [embedded.src_history.view(), embedded.dest_future.view()];
+    let condition_blocks = [embedded.dest_history.view(), cond_embedded.view()];
+    let clean = ksg_without_native_noise(config);
+    ksg_cmi(&variables, &condition_blocks, &clean, output, workers)
+}
+
+/// Rényi transfer entropy `T_{X -> Y}` over source and destination variable
+/// blocks with runtime histories and step size (global only).
+///
+/// Embedding follows the oldest-first `te_observations` convention with
+/// `max_delay = max(src_hist_len, dest_hist_len) * step_size` and embedded
+/// length `S = ceil((n - max_delay) / step_size)`. The value is the Rényi CMI
+/// combination `H_alpha(X_past, Y_past) + H_alpha(Y_future, Y_past) -
+/// H_alpha(X_past, Y_future, Y_past) - H_alpha(Y_past)`. Local values are not
+/// implemented. [`OutputRequest::LocalAndGlobal`] returns
+/// [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, missing or
+/// empty blocks, mismatched rows, non-finite values, invalid histories/step,
+/// dimensions above [`MAX_DIMENSION`] in the embedded joint space, a maximum
+/// delay not smaller than the row count, invalid `k` sample bounds, or
+/// unsupported local output.
+pub fn renyi_te(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    config: &RenyiConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let embedding = embedding_params(
+        config.src_hist_len,
+        config.dest_hist_len,
+        config.cond_hist_len,
+        config.step_size,
+    );
+    let layout = validate_te_layout(source, dest, None, embedding)?;
+    validate_self_k(config.k, layout.embedded_rows)?;
+    rejected_local_values("Renyi transfer entropy", output)?;
+    let mut noise = None;
+    let embedded = embed_with_optional_noise(source, dest, None, embedding, &layout, &mut noise)?;
+    let variables = [embedded.src_history.view(), embedded.dest_future.view()];
+    let condition = [embedded.dest_history.view()];
+    renyi_cmi(
+        &variables,
+        &condition,
+        config,
+        OutputRequest::GlobalOnly,
+        workers,
+    )
+}
+
+/// Rényi conditional transfer entropy `T_{X -> Y | Z}` over source,
+/// destination and condition variable blocks with runtime histories and step
+/// size (global only).
+///
+/// The condition slice must contain at least one non-empty block and is
+/// concatenated in block order. `max_delay = max(src_hist_len, dest_hist_len,
+/// cond_hist_len) * step_size`. The value is the Rényi CMI combination over
+/// the embedded spaces (oldest-first ordering). Local values are not
+/// implemented. [`OutputRequest::LocalAndGlobal`] returns
+/// [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, missing or
+/// empty blocks (including missing condition blocks), mismatched rows,
+/// non-finite values, invalid histories/step, dimensions above
+/// [`MAX_DIMENSION`] in the embedded joint space, a maximum delay not smaller
+/// than the row count, invalid `k` sample bounds, or unsupported local output.
+pub fn renyi_cte(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &RenyiConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let embedding = embedding_params(
+        config.src_hist_len,
+        config.dest_hist_len,
+        config.cond_hist_len,
+        config.step_size,
+    );
+    let layout = validate_te_layout(source, dest, Some(condition), embedding)?;
+    validate_self_k(config.k, layout.embedded_rows)?;
+    rejected_local_values("Renyi conditional transfer entropy", output)?;
+    let mut noise = None;
+    let embedded = embed_with_optional_noise(
+        source,
+        dest,
+        Some(condition),
+        embedding,
+        &layout,
+        &mut noise,
+    )?;
+    let cond_embedded =
+        embedded
+            .cond_history
+            .as_ref()
+            .ok_or_else(|| ExpfamError::InvalidConfig {
+                detail: "conditional transfer entropy is missing its condition embedding"
+                    .to_string(),
+            })?;
+    let variables = [embedded.src_history.view(), embedded.dest_future.view()];
+    let condition_blocks = [embedded.dest_history.view(), cond_embedded.view()];
+    renyi_cmi(
+        &variables,
+        &condition_blocks,
+        config,
+        OutputRequest::GlobalOnly,
+        workers,
+    )
+}
+
+/// Tsallis transfer entropy `T_{X -> Y}` over source and destination variable
+/// blocks with runtime histories and step size (global only).
+///
+/// Embedding follows the oldest-first `te_observations` convention with
+/// `max_delay = max(src_hist_len, dest_hist_len) * step_size` and embedded
+/// length `S = ceil((n - max_delay) / step_size)`. The value is the Tsallis
+/// CMI combination `H_q(X_past, Y_past) + H_q(Y_future, Y_past) -
+/// H_q(X_past, Y_future, Y_past) - H_q(Y_past)`. For `q != 1`, `base` is
+/// ignored and the natural base-independent value is returned, matching
+/// [`TsallisConfig`]. Local values are not implemented.
+/// [`OutputRequest::LocalAndGlobal`] returns
+/// [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, missing or
+/// empty blocks, mismatched rows, non-finite values, invalid histories/step,
+/// dimensions above [`MAX_DIMENSION`] in the embedded joint space, a maximum
+/// delay not smaller than the row count, invalid `k` sample bounds, or
+/// unsupported local output.
+pub fn tsallis_te(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    config: &TsallisConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let embedding = embedding_params(
+        config.src_hist_len,
+        config.dest_hist_len,
+        config.cond_hist_len,
+        config.step_size,
+    );
+    let layout = validate_te_layout(source, dest, None, embedding)?;
+    validate_self_k(config.k, layout.embedded_rows)?;
+    rejected_local_values("Tsallis transfer entropy", output)?;
+    let mut noise = None;
+    let embedded = embed_with_optional_noise(source, dest, None, embedding, &layout, &mut noise)?;
+    let variables = [embedded.src_history.view(), embedded.dest_future.view()];
+    let condition = [embedded.dest_history.view()];
+    tsallis_cmi(
+        &variables,
+        &condition,
+        config,
+        OutputRequest::GlobalOnly,
+        workers,
+    )
+}
+
+/// Tsallis conditional transfer entropy `T_{X -> Y | Z}` over source,
+/// destination and condition variable blocks with runtime histories and step
+/// size (global only).
+///
+/// The condition slice must contain at least one non-empty block and is
+/// concatenated in block order. `max_delay = max(src_hist_len, dest_hist_len,
+/// cond_hist_len) * step_size`. The value is the Tsallis CMI combination over
+/// the embedded spaces (oldest-first ordering). For `q != 1`, `base` is
+/// ignored and the natural base-independent value is returned. Local values
+/// are not implemented. [`OutputRequest::LocalAndGlobal`] returns
+/// [`ExpfamError::LocalValuesUnsupported`].
+///
+/// # Errors
+///
+/// Returns structured [`ExpfamError`] for invalid config/workers, missing or
+/// empty blocks (including missing condition blocks), mismatched rows,
+/// non-finite values, invalid histories/step, dimensions above
+/// [`MAX_DIMENSION`] in the embedded joint space, a maximum delay not smaller
+/// than the row count, invalid `k` sample bounds, or unsupported local output.
+pub fn tsallis_cte(
+    source: &[ArrayView2<'_, f64>],
+    dest: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &TsallisConfig,
+    output: OutputRequest,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    config.validate()?;
+    workers.validate()?;
+    let embedding = embedding_params(
+        config.src_hist_len,
+        config.dest_hist_len,
+        config.cond_hist_len,
+        config.step_size,
+    );
+    let layout = validate_te_layout(source, dest, Some(condition), embedding)?;
+    validate_self_k(config.k, layout.embedded_rows)?;
+    rejected_local_values("Tsallis conditional transfer entropy", output)?;
+    let mut noise = None;
+    let embedded = embed_with_optional_noise(
+        source,
+        dest,
+        Some(condition),
+        embedding,
+        &layout,
+        &mut noise,
+    )?;
+    let cond_embedded =
+        embedded
+            .cond_history
+            .as_ref()
+            .ok_or_else(|| ExpfamError::InvalidConfig {
+                detail: "conditional transfer entropy is missing its condition embedding"
+                    .to_string(),
+            })?;
+    let variables = [embedded.src_history.view(), embedded.dest_future.view()];
+    let condition_blocks = [embedded.dest_history.view(), cond_embedded.view()];
+    tsallis_cmi(
+        &variables,
+        &condition_blocks,
+        config,
+        OutputRequest::GlobalOnly,
+        workers,
+    )
 }
 
 #[cfg(test)]

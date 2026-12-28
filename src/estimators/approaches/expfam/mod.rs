@@ -48,8 +48,9 @@
 //! worker policies and `force_cpu` propagation across:
 //! - KL: entropy/cross-entropy;
 //! - Rényi and Tsallis: entropy/cross-entropy/mutual information/conditional
-//!   mutual information;
-//! - KSG: mutual information/conditional mutual information.
+//!   mutual information/transfer entropy/conditional transfer entropy.
+//! - KSG: mutual information/conditional mutual information/transfer
+//!   entropy/conditional transfer entropy (with runtime histories and step).
 //!
 //! ## References
 //!
@@ -67,11 +68,13 @@ pub mod utils;
 pub mod runtime;
 #[cfg(feature = "expfam-runtime")]
 pub use runtime::{
-    ExpfamError, KlConfig, KsgCmiConfig, KsgConfig, KsgMiConfig, MAX_DIMENSION, MeasureResult,
-    NoiseConfig, OutputRequest, RenyiCmiConfig, RenyiConfig, RenyiMiConfig, TsallisCmiConfig,
-    TsallisConfig, TsallisMiConfig, WorkerPolicy, kl_cross_entropy, kl_entropy, ksg_cmi, ksg_mi,
-    renyi_cmi, renyi_cross_entropy, renyi_entropy, renyi_mi, tsallis_cmi, tsallis_cross_entropy,
-    tsallis_entropy, tsallis_mi,
+    ExpfamError, KlConfig, KsgCmiConfig, KsgConfig, KsgCteConfig, KsgMiConfig, KsgTeConfig,
+    MAX_DIMENSION, MeasureResult, NoiseConfig, OutputRequest, RenyiCmiConfig, RenyiConfig,
+    RenyiCteConfig, RenyiMiConfig, RenyiTeConfig, TsallisCmiConfig, TsallisConfig,
+    TsallisCteConfig, TsallisMiConfig, TsallisTeConfig, WorkerPolicy, kl_cross_entropy, kl_entropy,
+    ksg_cmi, ksg_cte, ksg_mi, ksg_te, renyi_cmi, renyi_cross_entropy, renyi_cte, renyi_entropy,
+    renyi_mi, renyi_te, tsallis_cmi, tsallis_cross_entropy, tsallis_cte, tsallis_entropy,
+    tsallis_mi, tsallis_te,
 };
 
 #[cfg(feature = "gpu")]
