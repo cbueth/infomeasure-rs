@@ -549,7 +549,8 @@
 //!         Entropy::new_discrete(array![0, 0, 1, 1, 2, 2]),
 //!     ],
 //!     None, // uniform weights
-//! );
+//! )
+//! .expect("valid discrete JSD inputs");
 //! let jsd_three = jsd(
 //!     &[
 //!         Entropy::new_discrete(array![0, 0, 0, 1, 1, 2]),
@@ -557,13 +558,18 @@
 //!         Entropy::new_discrete(array![0, 1, 1, 1, 2, 2]),
 //!     ],
 //!     Some(&[0.5, 0.25, 0.25]), // generalized, n distributions with weights
-//! );
+//! )
+//! .expect("valid weighted discrete JSD inputs");
 //! assert!(jsd_two >= -1e-12 && jsd_three >= -1e-12);
 //!
 //! // Continuous data: pool the samples into one kernel estimate
 //! let x = array![1.0, 2.0, 2.5, 4.0, 5.0];
 //! let y = array![1.5, 2.2, 3.0, 4.4, 5.5];
-//! assert!(jsd_kernel_1d(&[x, y], None, 1.0, "gaussian").is_finite());
+//! assert!(
+//!     jsd_kernel_1d(&[x, y], 1.0, "gaussian")
+//!         .expect("valid kernel JSD inputs")
+//!         .is_finite()
+//! );
 //! ```
 //!
 //! See the [KLD](crate::guide::kld) and [JSD](crate::guide::jsd) guides for the theory.

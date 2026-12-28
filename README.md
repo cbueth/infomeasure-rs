@@ -70,7 +70,7 @@ use infomeasure::estimators::composite_measures::{Kld, jsd};
 let p = Entropy::new_discrete(array![0, 0, 0, 1, 1, 2]);
 let q = Entropy::new_discrete(array![0, 0, 1, 1, 2, 2]);
 let kld = p.kld(&q);          // KLD(P||Q) = H_Q(P) - H(P), asymmetric
-let jsd = jsd(&[p, q], None); // symmetric, bounded by ln(2)
+let jsd = jsd(&[p, q], None).expect("valid JSD inputs"); // symmetric, bounded by ln(2)
 println!("KLD: {kld}, JSD: {jsd}");
 ```
 

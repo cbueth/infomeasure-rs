@@ -57,6 +57,7 @@
 //! - [García-Portugués, 2025](crate::guide::references#garcia_portugues2025)
 
 mod kernel_estimator; // core kernel entropy implementation
+pub(crate) use kernel_estimator::validate_kernel_config;
 pub use kernel_estimator::*; // re-export KernelEntropy, KernelData, etc.
 
 /// Runtime-dimensional dedicated kernel measure API.

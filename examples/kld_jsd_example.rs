@@ -25,7 +25,8 @@ fn main() {
             Entropy::new_discrete(array![0, 1, 1, 1, 1, 2, 2, 2]),
         ],
         None,
-    );
+    )
+    .expect("valid discrete JSD inputs");
     let jsd_three = jsd(
         &[
             Entropy::new_discrete(array![0, 0, 0, 0, 0, 1, 2, 3]),
@@ -33,12 +34,13 @@ fn main() {
             Entropy::new_discrete(array![0, 1, 1, 1, 2, 2, 3, 3]),
         ],
         Some(&[0.5, 0.25, 0.25]),
-    );
+    )
+    .expect("valid weighted discrete JSD inputs");
     println!("JSD(P, Q) = {jsd_two}  (symmetric, bounded by ln 2)");
     println!("JSD_π(P, Q, R) = {jsd_three}");
 
     let x = array![-1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5];
     let y = array![1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5];
-    let jsd_kernel = jsd_kernel_1d(&[x, y], None, 1.0, "gaussian");
+    let jsd_kernel = jsd_kernel_1d(&[x, y], 1.0, "gaussian").expect("valid kernel JSD inputs");
     println!("JSD (kernel, gaussian) = {jsd_kernel}");
 }

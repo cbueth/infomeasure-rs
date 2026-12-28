@@ -23,7 +23,8 @@ fn jsd_discrete_python_parity(#[case] p: Vec<i32>, #[case] q: Vec<i32>) {
             Entropy::new_discrete(Array1::from(q.clone())),
         ],
         None,
-    );
+    )
+    .expect("valid discrete JSD inputs");
     let d_py = python::calculate_jsd(&[p, q], "discrete", &[]).expect("python jsd discrete");
     assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-10);
 }
@@ -39,7 +40,8 @@ fn jsd_bayes_python_parity(#[case] p: Vec<i32>, #[case] q: Vec<i32>) {
             Entropy::new_bayes(Array1::from(q.clone()), AlphaParam::Laplace, None),
         ],
         None,
-    );
+    )
+    .expect("valid bayes JSD inputs");
     let kwargs = [("alpha".to_string(), "\"laplace\"".to_string())];
     let d_py = python::calculate_jsd(&[p, q], "bayes", &kwargs).expect("python jsd bayes");
     assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-10);
@@ -56,7 +58,8 @@ fn jsd_shrink_python_parity(#[case] p: Vec<i32>, #[case] q: Vec<i32>) {
             Entropy::new_shrink(Array1::from(q.clone())),
         ],
         None,
-    );
+    )
+    .expect("valid shrink JSD inputs");
     let d_py = python::calculate_jsd(&[p, q], "shrink", &[]).expect("python jsd shrink");
     assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-10);
 }
@@ -75,7 +78,8 @@ fn jsd_ordinal_python_parity(#[values(2, 3, 4)] order: usize) {
             Entropy::new_ordinal(y.clone(), order),
         ],
         None,
-    );
+    )
+    .expect("valid ordinal JSD inputs");
     let kwargs = [
         ("embedding_dim".to_string(), order.to_string()),
         ("stable".to_string(), "True".to_string()),
@@ -92,12 +96,31 @@ fn jsd_ordinal_python_parity(#[values(2, 3, 4)] order: usize) {
 fn jsd_kernel_python_parity(#[case] kernel: &str, #[case] bandwidth: f64) {
     let x = array![1.0, 2.0, 2.5, 4.0, 5.0, 5.5, 6.0, 7.0];
     let y = array![1.5, 2.2, 3.0, 4.4, 5.5, 6.0, 6.8, 7.5];
-    let d_rust = jsd_kernel_1d(&[x.clone(), y.clone()], None, bandwidth, kernel);
+    let d_rust =
+        jsd_kernel_1d(&[x.clone(), y.clone()], bandwidth, kernel).expect("valid kernel JSD inputs");
     let kwargs = [
         ("kernel".to_string(), format!("\"{kernel}\"")),
         ("bandwidth".to_string(), bandwidth.to_string()),
     ];
     let d_py = python::calculate_jsd(&[x.to_vec(), y.to_vec()], "kernel", &kwargs)
         .expect("python jsd kernel");
+    assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-8);
+}
+
+#[rstest]
+#[case("box", 0.5)]
+#[case("box", 1.0)]
+#[case("gaussian", 1.0)]
+fn jsd_kernel_unequal_length_python_parity(#[case] kernel: &str, #[case] bandwidth: f64) {
+    let x = array![1.0, 2.0, 2.5, 4.0, 5.0, 5.5, 6.0, 7.0];
+    let y = array![1.5, 2.2, 4.4, 6.0, 7.5];
+    let d_rust =
+        jsd_kernel_1d(&[x.clone(), y.clone()], bandwidth, kernel).expect("valid kernel JSD inputs");
+    let kwargs = [
+        ("kernel".to_string(), format!("\"{kernel}\"")),
+        ("bandwidth".to_string(), bandwidth.to_string()),
+    ];
+    let d_py = python::calculate_jsd(&[x.to_vec(), y.to_vec()], "kernel", &kwargs)
+        .expect("python unequal-length jsd kernel");
     assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-8);
 }

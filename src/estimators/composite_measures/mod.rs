@@ -17,6 +17,8 @@
 //!   Bayes, shrinkage, ordinal).
 //! - [`jsd_kernel_1d`] / [`jsd_kernel_nd`] — Jensen–Shannon divergence for
 //!   continuous data via a pooled kernel density estimate.
+//! - [`JsdError`] — structured validation errors returned by the fallible JSD
+//!   entry points.
 //!
 //! See the [KLD guide](crate::guide::kld) and [JSD guide](crate::guide::jsd)
 //! for the theory and the full compatibility matrix.
@@ -24,5 +26,5 @@
 mod jsd;
 mod kld;
 
-pub use jsd::{jsd, jsd_kernel_1d, jsd_kernel_nd};
+pub use jsd::{JsdError, jsd, jsd_kernel_1d, jsd_kernel_nd};
 pub use kld::{Kld, kld};

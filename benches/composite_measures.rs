@@ -87,7 +87,7 @@ fn bench_jsd(c: &mut Criterion) {
             Entropy::new_discrete(Array1::from(codes(size, 12))),
         ];
         group.bench_with_input(BenchmarkId::new("discrete_pair", size), &size, |b, _| {
-            b.iter(|| black_box(jsd(&pair, None)));
+            b.iter(|| black_box(jsd(&pair, None).expect("valid discrete JSD bench inputs")));
         });
 
         // generalized/weighted: three distributions.
@@ -101,7 +101,11 @@ fn bench_jsd(c: &mut Criterion) {
             BenchmarkId::new("discrete_weighted3", size),
             &size,
             |b, _| {
-                b.iter(|| black_box(jsd(&triple, Some(&weights))));
+                b.iter(|| {
+                    black_box(
+                        jsd(&triple, Some(&weights)).expect("valid weighted JSD bench inputs"),
+                    )
+                });
             },
         );
     }
@@ -113,7 +117,12 @@ fn bench_jsd(c: &mut Criterion) {
             Array1::from(normals(size, 22)),
         ];
         group.bench_with_input(BenchmarkId::new("kernel", size), &size, |b, _| {
-            b.iter(|| black_box(jsd_kernel_1d(&continuous, None, BANDWIDTH, "gaussian")));
+            b.iter(|| {
+                black_box(
+                    jsd_kernel_1d(&continuous, BANDWIDTH, "gaussian")
+                        .expect("valid kernel JSD bench inputs"),
+                )
+            });
         });
     }
     group.finish();
