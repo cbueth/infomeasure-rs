@@ -33,11 +33,11 @@ that cap is ever raised. A floating test job can therefore delay a bench run but
 never overlap it.
 
 ### Test Pipeline (`.woodpecker/test.yml`)
-PR gate on either runner. The suite is split by topic (`expfam`, `kernel`,
-`discrete`, `misc`, `ordinal`, `lib`, `noparallel`) as a matrix, so several
-smaller jobs distribute across the two runners; each job builds for itself
-(jobs may land on different runners and don't share a workspace). The heavier
-topics finish sooner on the GPU box.
+PR gate on either runner. The suite is split by topic (`expfam`,
+`expfam-runtime`, `kernel`, `kernel-runtime`, `discrete`, `misc`, `ordinal`,
+`lib`, `noparallel`) as a matrix, so several smaller jobs distribute across the
+two runners; each job builds for itself (jobs may land on different runners and
+don't share a workspace). The heavier topics finish sooner on the GPU box.
 
 ### Nightly Test Pipeline (`.woodpecker/test-nightly.yml`)
 Triggered by a cron job named `test-nightly` on `main` (repo settings → Cron).
@@ -45,8 +45,8 @@ Runs `beta` on the CPU runner, plus beta `clippy`, so PRs can stay stable-only.
 
 ### GPU Test Pipeline (`.woodpecker/test-gpu.yml`)
 Runs on the GPU runner with `--features gpu`: the GPU-accelerated correctness
-tests plus the ignored discrete GPU smoke test. A guard fails the run if only a
-software adapter is found.
+tests (including the `expfam-runtime` tests), plus the ignored discrete GPU
+smoke test. A guard fails the run if only a software adapter is found.
 
 ### Benchmark Pipeline (`.woodpecker/bench.yml`)
 Runs Criterion benchmarks on the GPU runner and reports to
