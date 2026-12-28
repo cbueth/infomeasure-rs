@@ -35,6 +35,7 @@
 
 ### Misc
 
+- feat(expfam): add runtime KSG and Renyi/Tsallis MI/CMI API [[#138](https://codeberg.org/cbueth/infomeasure-rs/pulls/138)]
 - fix(kernel): align box and Gaussian parity with Python [[#132](https://codeberg.org/cbueth/infomeasure-rs/pulls/132)]
 
 ## [0.7.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.7.0) - 2026-11-16
