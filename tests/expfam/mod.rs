@@ -16,5 +16,7 @@ mod python_validation_expfam;
 mod renyi_parity;
 mod renyi_python_parity;
 mod renyi_tsallis_core_parity;
+#[cfg(feature = "expfam-runtime")]
+mod runtime_api;
 mod tsallis_parity;
 mod tsallis_python_parity;

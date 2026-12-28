@@ -42,6 +42,11 @@ parallel = ["dep:rayon"]
 # consumers do not compile the 32 const-K runtime dispatch monomorphizations;
 # language bindings enable this feature when they need dynamic dimensions.
 kernel-runtime = []
+# Opt-in runtime-dimensional exponential-family entropy/cross-entropy API.
+# Off by default so core Rust consumers do not compile the 32 const-K runtime
+# dispatch monomorphizations; language bindings enable this feature when they
+# need dynamic dimensions.
+expfam-runtime = []
 profiling = ["dep:pprof"]
 
 [dependencies.pprof]
