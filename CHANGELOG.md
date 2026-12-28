@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-27
+## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-28
 
 ### ❤️ Thanks to all contributors! ❤️
 
@@ -9,6 +9,10 @@
 ### 💥 Breaking changes
 
 - feat(expfam)!: add runtime Minkowski metric support [[#135](https://codeberg.org/cbueth/infomeasure-rs/pulls/135)]
+
+### ✨ Features
+
+- feat(expfam): add opt-in runtime entropy and cross-entropy API [[#137](https://codeberg.org/cbueth/infomeasure-rs/pulls/137)]
 
 ### ⚡ Performance
 
