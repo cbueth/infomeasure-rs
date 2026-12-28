@@ -76,5 +76,5 @@ steps:
       # the runner: 1 thread 300 s, 4 threads 91 s, 8 threads 79 s, all rc=0 —
       # the old single-thread restriction (per-test devices) no longer applies.
       - cargo test -j 8 --features gpu,parallel,kernel-runtime,expfam-runtime --test all_tests gpu -- --test-threads 4
-      - cargo test -j 8 --features gpu,parallel,kernel-runtime,expfam-runtime --test all_tests expfam::runtime_api -- --test-threads 4
+      - cargo test -j 8 --features gpu,parallel,kernel-runtime,expfam-runtime --test all_tests expfam::runtime -- --test-threads 4
       - cargo test -j 8 --features gpu,parallel,kernel-runtime,expfam-runtime --test all_tests discrete_gpu_batch_matches_cpu -- --ignored --test-threads 1

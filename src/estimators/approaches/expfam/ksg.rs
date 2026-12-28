@@ -377,7 +377,7 @@ fn next_up(x: f64) -> f64 {
 /// difference is bounded by the $L_p$ norm. Scanning that slab and filtering
 /// with metric-aware powered comparisons yields identical integer counts at
 /// every dimensionality.
-struct SortedSpace<const D: usize> {
+pub(crate) struct SortedSpace<const D: usize> {
     /// Points ascending by `[0]` (`total_cmp`; input contains no NaNs).
     points: Vec<[f64; D]>,
     /// Canonicalized metric shared by every query on this space.
@@ -386,7 +386,7 @@ struct SortedSpace<const D: usize> {
 
 impl<const D: usize> SortedSpace<D> {
     #[inline]
-    fn new(mut points: Vec<[f64; D]>, metric: MinkowskiP) -> Self {
+    pub(crate) fn new(mut points: Vec<[f64; D]>, metric: MinkowskiP) -> Self {
         points.sort_by(|a, b| a[0].total_cmp(&b[0]));
         Self {
             points,
@@ -518,7 +518,7 @@ impl<const D: usize> SortedSpace<D> {
     /// Python's KSG `query_ball_point` convention for every $p \ge 1$ and both
     /// boundary modes (the test-only [`count_neighbors_within`] reference covers
     /// the specialized Chebyshev/Euclidean cases).
-    fn count_within(&self, query: &[f64; D], eps: f64, exclusive: bool) -> usize {
+    pub(crate) fn count_within(&self, query: &[f64; D], eps: f64, exclusive: bool) -> usize {
         if D == 1 {
             return self.count_within_1d(query[0], eps, exclusive);
         }
