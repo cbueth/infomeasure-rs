@@ -104,7 +104,8 @@
 //!   callers.
 //! - `expfam-runtime`: Enable the runtime-dimensional exponential-family API
 //!   (`estimators::approaches::expfam::runtime`): KL entropy/cross-entropy;
-//!   Rényi/Tsallis entropy, cross-entropy, MI and CMI; KSG MI/CMI. Includes
+//!   Rényi/Tsallis entropy, cross-entropy, MI, CMI, TE and CTE. KSG MI, CMI,
+//!   TE and CTE (with runtime TE/CTE histories and step size). Includes
 //!   structured errors, validated configs, runtime Minkowski metrics and
 //!   optional seeded KL/KSG noise. Off by default to avoid the 32 const-K
 //!   dispatch monomorphizations.
