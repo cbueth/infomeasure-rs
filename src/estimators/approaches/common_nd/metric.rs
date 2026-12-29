@@ -168,6 +168,19 @@ impl MinkowskiP {
         matches!(self.0, MinkowskiPKind::Two | MinkowskiPKind::Inf)
     }
 
+    /// Whether a Type I zero-radius query counts coincident points under
+    /// SciPy's KDTree ball semantics.
+    ///
+    /// Python passes `r = nextafter(0, -inf)` to `query_ball_point`. Finite
+    /// integer powers `p >= 2` underflow that negative radius to zero in
+    /// powered space, non-integer powers produce NaN, and `p = 1` or `p = inf`
+    /// keep the radius negative.
+    #[inline]
+    pub(crate) fn zero_radius_next_down_counts_coincident(self) -> bool {
+        let p = self.p();
+        p.is_finite() && p >= 2.0 && p.fract() == 0.0
+    }
+
     /// Powered distance $\sum_i |a_i - b_i|^p$ in the metric's power space.
     #[inline]
     pub fn powered_distance<const K: usize>(self, a: &[f64; K], b: &[f64; K]) -> f64 {

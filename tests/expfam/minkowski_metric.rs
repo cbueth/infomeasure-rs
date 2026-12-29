@@ -125,10 +125,20 @@ fn kth_cross_radii(query: &[Row], reference: &[Row], k: usize, p: f64) -> Vec<f6
         .collect()
 }
 
+fn zero_radius_counts_coincident(p: f64) -> bool {
+    p.is_finite() && p >= 2.0 && p.fract() == 0.0
+}
+
 /// Count points inside the Python/KSG semantics ball: for non-Chebyshev
 /// metrics Type-I strictness is `r = nextafter(eps, -inf)` in the powered
 /// space (`sum |diff|^p <= r^p`), while Type-II is inclusive at `eps`.
 fn count_python_ball(points: &[Row], query: &Row, eps: f64, p: f64, exclusive: bool) -> usize {
+    if exclusive && eps == 0.0 && zero_radius_counts_coincident(p) {
+        return points
+            .iter()
+            .filter(|other| lp_powered(query, other, p) == 0.0)
+            .count();
+    }
     if exclusive && eps <= 0.0 {
         return 0;
     }
@@ -353,6 +363,8 @@ fn ksg_mi_oracle(
                     count(&x_rows, i, eps_i, true),
                     count(&y_rows, i, eps_i, true),
                 )
+            } else if eps_i == 0.0 && zero_radius_counts_coincident(p) {
+                (count(&x_rows, i, 0.0, false), count(&y_rows, i, 0.0, false))
             } else {
                 (0, 0)
             }
@@ -399,6 +411,12 @@ fn ksg_cmi_oracle(
                     count_python_ball(&xz_rows, &xz_rows[i], eps_i, p, true) - 1,
                     count_python_ball(&yz_rows, &yz_rows[i], eps_i, p, true) - 1,
                     count_python_ball(&z_rows, &z_rows[i], eps_i, p, true) - 1,
+                )
+            } else if eps_i == 0.0 && zero_radius_counts_coincident(p) {
+                (
+                    count_python_ball(&xz_rows, &xz_rows[i], 0.0, p, false),
+                    count_python_ball(&yz_rows, &yz_rows[i], 0.0, p, false),
+                    count_python_ball(&z_rows, &z_rows[i], 0.0, p, false),
                 )
             } else {
                 (0, 0, 0)

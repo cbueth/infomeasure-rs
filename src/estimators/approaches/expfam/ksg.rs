@@ -129,6 +129,22 @@ fn count_neighbors_within<const K: usize>(
     count
 }
 
+#[inline]
+fn ksg_type1_marginal_count<const D: usize>(
+    sorted: &SortedSpace<D>,
+    point: &[f64; D],
+    eps: f64,
+    metric: MinkowskiP,
+) -> usize {
+    if eps > 0.0 {
+        sorted.count_within(point, eps, true).saturating_sub(1)
+    } else if eps == 0.0 && metric.zero_radius_next_down_counts_coincident() {
+        sorted.count_within(point, 0.0, false)
+    } else {
+        0
+    }
+}
+
 macro_rules! impl_ksg_mi {
     ($name:ident, $num_rvs:expr, ($($d_param:ident),*), ($($d_idx:expr),*)) => {
         #[doc = concat!("KSG (kNN-based) mutual information estimator for ", stringify!($num_rvs), " random variables")]
@@ -214,6 +230,7 @@ macro_rules! impl_ksg_mi {
             fn compute_local_mi(&self) -> Array1<f64>
             {
                 let n_samples = self.data[0].nrows();
+                let metric = self.metric.canonicalize();
                 let joint_data = concatenate(
                     Axis(1),
                     &self.data.iter().map(|d| d.view()).collect::<Vec<_>>(),
@@ -224,7 +241,7 @@ macro_rules! impl_ksg_mi {
                 let epsilons: Vec<f64> = super::utils::kth_neighbor_radii_points::<D_JOINT>(
                     &joint_points,
                     self.k,
-                    self.metric,
+                    metric,
                 );
 
                 // 2. Count neighbours in marginal spaces within epsilon
@@ -232,7 +249,7 @@ macro_rules! impl_ksg_mi {
                 $(
                     let m_data = self.data[$d_idx].view();
                     let m_points = NdDataset::<$d_param>::points_as_vec(m_data.to_owned());
-                    let m_sorted = SortedSpace::new(m_points.clone(), self.metric);
+                    let m_sorted = SortedSpace::new(m_points.clone(), metric);
 
                     #[cfg_attr(not(feature = "parallel"), allow(unused_labels))]
 
@@ -245,11 +262,7 @@ macro_rules! impl_ksg_mi {
                                 let p = &m_points[i];
                                 let eps = epsilons[i];
                                 let count = if self.ksg_type == KsgType::Type1 {
-                                    if eps > 0.0 {
-                                        m_sorted.count_within(p, eps, true) - 1
-                                    } else {
-                                        0
-                                    }
+                                    ksg_type1_marginal_count(&m_sorted, p, eps, metric)
                                 } else {
                                     m_sorted.count_within(p, eps, false)
                                 };
@@ -262,17 +275,8 @@ macro_rules! impl_ksg_mi {
                             let eps = epsilons[i];
 
                             let count = if self.ksg_type == KsgType::Type1 {
-                                // Type 1 uses strict inequality: dist < eps
-                                // Python uses: query_ball_point(r=nextafter(eps, -inf)) - (eps > 0 ? 1 : 0)
-                                if eps > 0.0 {
-                                    let raw = m_sorted.count_within(p, eps, true);
-                                    // Subtract 1 to exclude the point itself (same as Python)
-                                    raw - 1
-                                } else {
-                                    0
-                                }
+                                ksg_type1_marginal_count(&m_sorted, p, eps, metric)
                             } else {
-                                // Type 2 uses inclusive inequality: dist <= eps
                                 m_sorted.count_within(p, eps, false)
                             };
 
@@ -592,6 +596,7 @@ fn local_cmi_values<const D1C: usize, const D2C: usize, const DC: usize, S: Metr
     ksg_type: KsgType,
     base: f64,
     epsilons: &[f64],
+    metric: MinkowskiP,
     xz_sorted: &SortedSpace<D1C>,
     xz_points: &[[f64; D1C]],
     yz_sorted: &SortedSpace<D2C>,
@@ -619,6 +624,12 @@ fn local_cmi_values<const D1C: usize, const D2C: usize, const DC: usize, S: Metr
                                 S::count_within(xz_sorted, &xz_points[i], eps, true) as i32 - 1,
                                 S::count_within(yz_sorted, &yz_points[i], eps, true) as i32 - 1,
                                 S::count_within(z_sorted, &z_points[i], eps, true) as i32 - 1,
+                            )
+                        } else if eps == 0.0 && metric.zero_radius_next_down_counts_coincident() {
+                            (
+                                S::count_within(xz_sorted, &xz_points[i], 0.0, false) as i32,
+                                S::count_within(yz_sorted, &yz_points[i], 0.0, false) as i32,
+                                S::count_within(z_sorted, &z_points[i], 0.0, false) as i32,
                             )
                         } else {
                             (0, 0, 0)
@@ -649,13 +660,16 @@ fn local_cmi_values<const D1C: usize, const D2C: usize, const DC: usize, S: Metr
             let eps = epsilons[i];
 
             let (count_xz, count_yz, count_z) = if ksg_type == KsgType::Type1 {
-                // Algorithm 1 uses strict inequality (dist < eps)
-                // Python: query_ball_point(r=nextafter(eps, -inf)) - (eps > 0 ? 1 : 0)
                 if eps > 0.0 {
                     let raw_xz = S::count_within(xz_sorted, &xz_points[i], eps, true);
                     let raw_yz = S::count_within(yz_sorted, &yz_points[i], eps, true);
                     let raw_z = S::count_within(z_sorted, &z_points[i], eps, true);
                     (raw_xz as i32 - 1, raw_yz as i32 - 1, raw_z as i32 - 1)
+                } else if eps == 0.0 && metric.zero_radius_next_down_counts_coincident() {
+                    let c_xz = S::count_within(xz_sorted, &xz_points[i], 0.0, false);
+                    let c_yz = S::count_within(yz_sorted, &yz_points[i], 0.0, false);
+                    let c_z = S::count_within(z_sorted, &z_points[i], 0.0, false);
+                    (c_xz as i32, c_yz as i32, c_z as i32)
                 } else {
                     (0, 0, 0)
                 }
@@ -823,6 +837,7 @@ impl<
                 self.ksg_type,
                 self.base,
                 &epsilons,
+                metric,
                 &xz_sorted,
                 &xz_points,
                 &yz_sorted,
@@ -836,6 +851,7 @@ impl<
                 self.ksg_type,
                 self.base,
                 &epsilons,
+                metric,
                 &xz_sorted,
                 &xz_points,
                 &yz_sorted,
@@ -849,6 +865,7 @@ impl<
                 self.ksg_type,
                 self.base,
                 &epsilons,
+                metric,
                 &xz_sorted,
                 &xz_points,
                 &yz_sorted,
@@ -1576,8 +1593,9 @@ mod ksg_count_tests {
     }
 
     /// `eps == 0` with inclusive boundaries still counts coincident points
-    /// (distance 0 ≤ 0); exclusive counts nothing, matching Type-1's early
-    /// `eps > 0` guard upstream.
+    /// (distance 0 <= 0). Exclusive counts nothing here, while the Type I KSG
+    /// zero-radius branch uses the inclusive count for finite integer `p >= 2`
+    /// to mirror SciPy's `nextafter(0, -inf)` behavior.
     #[test]
     fn zero_epsilon_counts_coincident_points_when_inclusive() {
         let raw = array![[1.5], [1.5], [1.5], [2.0]];
