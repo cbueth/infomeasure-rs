@@ -44,8 +44,9 @@
 //!
 //! With the off-by-default `expfam-runtime` feature, the `runtime` module
 //! exposes a fallible, runtime-dimensional API with arbitrary column blocks,
-//! runtime Minkowski metrics, validated configs, optional seeded KL/KSG noise,
-//! worker policies and `force_cpu` propagation across:
+//! runtime Minkowski metrics, validated configs, optional seeded noise for
+//! KL, KSG, Rényi and Tsallis measures, worker policies and `force_cpu`
+//! propagation across:
 //! - KL: entropy/cross-entropy;
 //! - Rényi and Tsallis: entropy/cross-entropy/mutual information/conditional
 //!   mutual information/transfer entropy/conditional transfer entropy.

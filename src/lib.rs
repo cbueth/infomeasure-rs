@@ -107,8 +107,8 @@
 //!   Rényi/Tsallis entropy, cross-entropy, MI, CMI, TE and CTE. KSG MI, CMI,
 //!   TE and CTE (with runtime TE/CTE histories and step size). Includes
 //!   structured errors, validated configs, runtime Minkowski metrics and
-//!   optional seeded KL/KSG noise. Off by default to avoid the 32 const-K
-//!   dispatch monomorphizations.
+//!   optional seeded noise for KL, KSG, Rényi and Tsallis measures. Off by
+//!   default to avoid the 32 const-K dispatch monomorphizations.
 //!
 //! `gpu` and `parallel` are opt-in and produce identical results to the plain
 //! CPU path; when both are enabled the GPU tier decides first and `parallel`

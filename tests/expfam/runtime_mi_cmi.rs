@@ -6,6 +6,10 @@
 
 //! Tests for the runtime-dimensional expfam mutual-information / CMI API.
 
+use super::runtime_support::{
+    NoiseVariants, assert_noise_overflow, assert_policy_and_alt_bits_equal,
+    assert_seeded_noise_contract, pre_noise_blocks, views,
+};
 use infomeasure::estimators::KsgType;
 use infomeasure::estimators::approaches::MinkowskiP;
 use infomeasure::estimators::approaches::expfam::ksg::{
@@ -23,13 +27,11 @@ use infomeasure::estimators::approaches::expfam::tsallis::{
 use infomeasure::estimators::approaches::expfam::{
     ExpfamError, KsgCmiConfig, KsgConfig, KsgMiConfig, MAX_DIMENSION, NoiseConfig, OutputRequest,
     RenyiCmiConfig, RenyiConfig, RenyiMiConfig, TsallisCmiConfig, TsallisConfig, TsallisMiConfig,
-    WorkerPolicy, ksg_cmi, ksg_mi, renyi_cmi, renyi_mi, tsallis_cmi, tsallis_mi,
+    WorkerPolicy, ksg_cmi, ksg_mi, renyi_cmi, renyi_entropy, renyi_mi, tsallis_cmi,
+    tsallis_entropy, tsallis_mi,
 };
 use infomeasure::estimators::traits::{GlobalValue, LocalValues};
 use ndarray::{Array1, Array2, ArrayView2, array, s};
-use rand::SeedableRng;
-use rand::rngs::SmallRng;
-use rand_distr::{Distribution, Normal};
 
 const METRICS: [f64; 5] = [1.0, 1.5, 2.0, 3.0, f64::INFINITY];
 
@@ -172,6 +174,11 @@ fn ksg_and_mi_config_aliases_validate_like_c1a() {
             Err(ExpfamError::InvalidMetric { .. })
         ));
     }
+    assert_eq!(RenyiConfig::new(2, 0.5).unwrap().noise, NoiseConfig::none());
+    assert_eq!(
+        TsallisConfig::new(2, 0.5).unwrap().noise,
+        NoiseConfig::none()
+    );
     for level in [-1e-3, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(matches!(
             NoiseConfig::new(level, Some(1)),
@@ -181,7 +188,50 @@ fn ksg_and_mi_config_aliases_validate_like_c1a() {
             KsgConfig::new(2).unwrap().with_noise(level, None),
             Err(ExpfamError::InvalidNoise { .. })
         ));
+        assert!(matches!(
+            RenyiConfig::new(2, 0.5).unwrap().with_noise(level, None),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
+        assert!(matches!(
+            TsallisConfig::new(2, 0.5).unwrap().with_noise(level, None),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
+        assert!(matches!(
+            TsallisConfig::new(2, 1.0)
+                .unwrap()
+                .with_noise(level, Some(3)),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
     }
+    let custom_noise = NoiseConfig::seeded(0.01, 5).unwrap();
+    assert_eq!(
+        RenyiMiConfig::new(2, 0.5)
+            .unwrap()
+            .with_noise_config(custom_noise)
+            .unwrap()
+            .noise,
+        custom_noise
+    );
+    assert_eq!(
+        TsallisCmiConfig::new(2, 0.5)
+            .unwrap()
+            .with_noise_config(custom_noise)
+            .unwrap()
+            .noise,
+        custom_noise
+    );
+    let mut bad_renyi_noise = RenyiConfig::new(2, 0.5).unwrap();
+    bad_renyi_noise.noise.level = -0.25;
+    assert!(matches!(
+        bad_renyi_noise.validate(),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    let mut bad_tsallis_noise = TsallisConfig::new(2, 0.5).unwrap();
+    bad_tsallis_noise.noise.level = f64::NAN;
+    assert!(matches!(
+        bad_tsallis_noise.validate(),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
     let canonical = KsgConfig::new(2)
         .unwrap()
         .with_minkowski_p(f64::INFINITY)
@@ -397,6 +447,34 @@ fn cmi_validation_errors_are_structured() {
         Err(ExpfamError::TooFewConditionBlocks {
             minimum: 1,
             actual: 0
+        })
+    ));
+    assert!(matches!(
+        renyi_cmi(&[], &[z.view()], &renyi, global, cpu()),
+        Err(ExpfamError::TooFewVariables {
+            minimum: 2,
+            actual: 0
+        })
+    ));
+    assert!(matches!(
+        renyi_cmi(&[x.view()], &[z.view()], &renyi, global, cpu()),
+        Err(ExpfamError::TooFewVariables {
+            minimum: 2,
+            actual: 1
+        })
+    ));
+    assert!(matches!(
+        tsallis_cmi(&[], &[z.view()], &tsallis, global, cpu()),
+        Err(ExpfamError::TooFewVariables {
+            minimum: 2,
+            actual: 0
+        })
+    ));
+    assert!(matches!(
+        tsallis_cmi(&[x.view()], &[z.view()], &tsallis, global, cpu()),
+        Err(ExpfamError::TooFewVariables {
+            minimum: 2,
+            actual: 1
         })
     ));
     assert!(matches!(
@@ -1448,19 +1526,6 @@ fn ksg_local_global_conventions_and_strided_views() {
 // Noise policy and ordering
 // ---------------------------------------------------------------------------
 
-fn pre_noise_blocks(blocks: &[&Array2<f64>], level: f64, seed: u64) -> Vec<Array2<f64>> {
-    let mut rng = SmallRng::seed_from_u64(seed);
-    let normal = Normal::new(0.0, level).unwrap();
-    blocks
-        .iter()
-        .map(|block| {
-            Array2::from_shape_fn(block.raw_dim(), |(row, col)| {
-                block[[row, col]] + normal.sample(&mut rng)
-            })
-        })
-        .collect()
-}
-
 #[test]
 fn ksg_noise_zero_seeded_order_and_overflow() {
     let (x, y, z) = fixture_xyz();
@@ -2021,6 +2086,607 @@ fn tsallis_q1_matches_renyi_alpha1_and_base_scaling() {
     .unwrap()
     .global;
     assert_close(cmi_tsallis, cmi_renyi, "Tsallis q=1 vs Renyi alpha=1 CMI");
+}
+
+struct GeneralizedCmiFixture {
+    x1: Array2<f64>,
+    x2: Array2<f64>,
+    x3: Array2<f64>,
+    c1: Array2<f64>,
+    c2: Array2<f64>,
+}
+
+fn generalized_cmi_fixture() -> GeneralizedCmiFixture {
+    let rows = 14usize;
+    let x1 = Array2::from_shape_fn((rows, 2), |(i, j)| {
+        (((i * 7 + j * 5 + 1) % 13) as f64) / 3.0
+    });
+    let x2 = Array2::from_shape_fn((rows, 1), |(i, _)| {
+        (((i * 3 + i * i + 2) % 11) as f64) / 2.0
+    });
+    let x3 = Array2::from_shape_fn((rows, 2), |(i, j)| {
+        (((i * 5 + j * 2 + 3) % 17) as f64) / 4.0
+    });
+    let c1 = Array2::from_shape_fn((rows, 1), |(i, _)| (((i * 2 + 4) % 9) as f64) / 3.0);
+    let c2 = Array2::from_shape_fn((rows, 2), |(i, j)| {
+        (((i * 4 + j * 7 + 1) % 15) as f64) / 5.0
+    });
+    GeneralizedCmiFixture { x1, x2, x3, c1, c2 }
+}
+
+fn renyi_cmi_formula(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &RenyiConfig,
+) -> f64 {
+    let mut marginal_sum = 0.0;
+    for variable in variables {
+        let mut space = Vec::with_capacity(1 + condition.len());
+        space.push(*variable);
+        space.extend_from_slice(condition);
+        marginal_sum += renyi_entropy(&space, config, OutputRequest::GlobalOnly, cpu())
+            .unwrap()
+            .global;
+    }
+    let mut joint = Vec::with_capacity(variables.len() + condition.len());
+    joint.extend_from_slice(variables);
+    joint.extend_from_slice(condition);
+    let h_joint = renyi_entropy(&joint, config, OutputRequest::GlobalOnly, cpu())
+        .unwrap()
+        .global;
+    let h_cond = renyi_entropy(condition, config, OutputRequest::GlobalOnly, cpu())
+        .unwrap()
+        .global;
+    marginal_sum - h_joint - h_cond
+}
+
+fn tsallis_cmi_formula(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    config: &TsallisConfig,
+) -> f64 {
+    let mut marginal_sum = 0.0;
+    for variable in variables {
+        let mut space = Vec::with_capacity(1 + condition.len());
+        space.push(*variable);
+        space.extend_from_slice(condition);
+        marginal_sum += tsallis_entropy(&space, config, OutputRequest::GlobalOnly, cpu())
+            .unwrap()
+            .global;
+    }
+    let mut joint = Vec::with_capacity(variables.len() + condition.len());
+    joint.extend_from_slice(variables);
+    joint.extend_from_slice(condition);
+    let h_joint = tsallis_entropy(&joint, config, OutputRequest::GlobalOnly, cpu())
+        .unwrap()
+        .global;
+    let h_cond = tsallis_entropy(condition, config, OutputRequest::GlobalOnly, cpu())
+        .unwrap()
+        .global;
+    marginal_sum - h_joint - h_cond
+}
+
+#[test]
+fn generalized_renyi_tsallis_cmi_matches_python_fixtures_and_formula() {
+    let GeneralizedCmiFixture { x1, x2, x3, c1, c2 } = generalized_cmi_fixture();
+    let variables = [x1.view(), x2.view(), x3.view()];
+    let condition = [c1.view(), c2.view()];
+    let global = OutputRequest::GlobalOnly;
+
+    for (alpha, expected) in [
+        (0.5, 2.7477890922548602),
+        (1.0, 1.9300823725546965),
+        (2.0, 0.6731136397285473),
+    ] {
+        let cfg = RenyiConfig::new(2, alpha).unwrap();
+        let got = renyi_cmi(&variables, &condition, &cfg, global, cpu())
+            .unwrap()
+            .global;
+        assert_close(
+            got,
+            expected,
+            &format!("3-variable Renyi CMI Python fixture alpha={alpha}"),
+        );
+        assert_close(
+            got,
+            renyi_cmi_formula(&variables, &condition, &cfg),
+            "3-variable Renyi CMI formula",
+        );
+    }
+    for (q_value, expected) in [
+        (0.5, -1503.9219931601015),
+        (1.0, 1.9300823725546965),
+        (2.0, 1.060082109014644),
+    ] {
+        let cfg = TsallisConfig::new(2, q_value).unwrap();
+        let got = tsallis_cmi(&variables, &condition, &cfg, global, cpu())
+            .unwrap()
+            .global;
+        assert_close(
+            got,
+            expected,
+            &format!("3-variable Tsallis CMI Python fixture q={q_value}"),
+        );
+        assert_close(
+            got,
+            tsallis_cmi_formula(&variables, &condition, &cfg),
+            "3-variable Tsallis CMI formula",
+        );
+    }
+
+    let two_variables = [x1.view(), x2.view()];
+    let renyi_two = renyi_cmi(
+        &two_variables,
+        &condition,
+        &RenyiConfig::new(2, 0.5).unwrap(),
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_close(
+        renyi_two,
+        -0.3477291869618715,
+        "2-variable 2D Renyi CMI fixture",
+    );
+    let tsallis_two = tsallis_cmi(
+        &two_variables,
+        &condition,
+        &TsallisConfig::new(2, 0.5).unwrap(),
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_close(
+        tsallis_two,
+        -132.7868712654269,
+        "2-variable 2D Tsallis CMI fixture",
+    );
+
+    let x4 = lcg_matrix(14, 1, 607);
+    let four_variables = [x1.view(), x2.view(), x3.view(), x4.view()];
+    let renyi_cfg = RenyiConfig::new(2, 0.75).unwrap();
+    let renyi_four = renyi_cmi(&four_variables, &condition, &renyi_cfg, global, cpu())
+        .unwrap()
+        .global;
+    assert_close(
+        renyi_four,
+        renyi_cmi_formula(&four_variables, &condition, &renyi_cfg),
+        "4-variable Renyi CMI formula",
+    );
+    let tsallis_cfg = TsallisConfig::new(2, 0.75).unwrap();
+    let tsallis_four = tsallis_cmi(&four_variables, &condition, &tsallis_cfg, global, cpu())
+        .unwrap()
+        .global;
+    assert_close(
+        tsallis_four,
+        tsallis_cmi_formula(&four_variables, &condition, &tsallis_cfg),
+        "4-variable Tsallis CMI formula",
+    );
+}
+
+#[test]
+fn generalized_renyi_tsallis_cmi_handles_dimension_32_boundary() {
+    let rows = 14usize;
+    let global = OutputRequest::GlobalOnly;
+    let x1 = lcg_matrix(rows, 10, 617);
+    let x2 = lcg_matrix(rows, 8, 619);
+    let x3 = lcg_matrix(rows, 6, 631);
+    let z1 = lcg_matrix(rows, 5, 641);
+    let z2 = lcg_matrix(rows, 3, 643);
+    let variables = [x1.view(), x2.view(), x3.view()];
+    let condition = [z1.view(), z2.view()];
+    assert_eq!(10 + 8 + 6 + 5 + 3, 32);
+
+    let renyi_cfg = RenyiConfig::new(2, 0.75).unwrap();
+    let renyi_32 = renyi_cmi(&variables, &condition, &renyi_cfg, global, cpu())
+        .unwrap()
+        .global;
+    assert_close(
+        renyi_32,
+        renyi_cmi_formula(&variables, &condition, &renyi_cfg),
+        "32D generalized Renyi CMI",
+    );
+    let tsallis_cfg = TsallisConfig::new(2, 1.5).unwrap();
+    let tsallis_32 = tsallis_cmi(&variables, &condition, &tsallis_cfg, global, cpu())
+        .unwrap()
+        .global;
+    assert_close(
+        tsallis_32,
+        tsallis_cmi_formula(&variables, &condition, &tsallis_cfg),
+        "32D generalized Tsallis CMI",
+    );
+
+    let extra = lcg_matrix(rows, 1, 647);
+    let too_many_conditions = [z1.view(), z2.view(), extra.view()];
+    assert!(matches!(
+        renyi_cmi(&variables, &too_many_conditions, &renyi_cfg, global, cpu()),
+        Err(ExpfamError::UnsupportedDimension { dimension: 33 })
+    ));
+    assert!(matches!(
+        tsallis_cmi(
+            &variables,
+            &too_many_conditions,
+            &tsallis_cfg,
+            global,
+            cpu()
+        ),
+        Err(ExpfamError::UnsupportedDimension { dimension: 33 })
+    ));
+}
+
+#[test]
+fn renyi_tsallis_mi_cmi_noise_zero_seeded_and_pre_noise_order() {
+    let x = lcg_matrix(30, 2, 641);
+    let y = lcg_matrix(30, 1, 643);
+    let w = lcg_matrix(30, 2, 647);
+    let z1 = lcg_matrix(30, 2, 653);
+    let z2 = lcg_matrix(30, 1, 659);
+    let level = 0.025;
+    let seed = 2027;
+    let global = OutputRequest::GlobalOnly;
+    let vars = [x.view(), y.view(), w.view()];
+    let cond = [z1.view(), z2.view()];
+
+    let pre_mi = pre_noise_blocks(&[&x, &y, &w], level, seed);
+    let pre_mi_views = views(&pre_mi);
+    let pre_mi_swapped = pre_noise_blocks(&[&w, &y, &x], level, seed);
+    let pre_mi_swapped_views = views(&pre_mi_swapped);
+    let pre_cmi = pre_noise_blocks(&[&x, &y, &w, &z1, &z2], level, seed);
+    let pre_cmi_views = views(&pre_cmi);
+    let pre_cmi_swapped_cond = pre_noise_blocks(&[&x, &y, &w, &z2, &z1], level, seed);
+    let pre_cmi_swapped_cond_views = views(&pre_cmi_swapped_cond);
+    let pre_two = pre_noise_blocks(&[&x, &y, &z1, &z2], level, seed);
+    let pre_two_views = views(&pre_two);
+
+    let renyi_default = RenyiConfig::new(3, 0.75).unwrap();
+    let renyi_zero = renyi_default.clone().with_noise(0.0, Some(seed)).unwrap();
+    let renyi_neg_zero = renyi_default.clone().with_noise(-0.0, Some(seed)).unwrap();
+    let renyi_seeded = renyi_default.clone().with_noise(level, Some(seed)).unwrap();
+    let renyi_other = renyi_default
+        .clone()
+        .with_noise(level, Some(seed + 1))
+        .unwrap();
+    let renyi_unseeded = renyi_default.clone().with_noise(level, None).unwrap();
+    let renyi_variants = NoiseVariants {
+        default: &renyi_default,
+        zero: [&renyi_zero, &renyi_neg_zero],
+        seeded: &renyi_seeded,
+        other_seed: &renyi_other,
+        unseeded: &renyi_unseeded,
+    };
+
+    let renyi_pre_mi = assert_seeded_noise_contract(
+        "Renyi MI",
+        &renyi_variants,
+        |cfg| renyi_mi(&vars, cfg, global, cpu()).unwrap().global,
+        || {
+            renyi_mi(&pre_mi_views, &renyi_default, global, cpu())
+                .unwrap()
+                .global
+        },
+    );
+    let renyi_pre_mi_swapped = renyi_mi(&pre_mi_swapped_views, &renyi_default, global, cpu())
+        .unwrap()
+        .global;
+    let renyi_seeded_mi_swapped = renyi_mi(
+        &[w.view(), y.view(), x.view()],
+        &renyi_seeded,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        renyi_seeded_mi_swapped.to_bits(),
+        renyi_pre_mi_swapped.to_bits()
+    );
+    assert_ne!(renyi_pre_mi_swapped.to_bits(), renyi_pre_mi.to_bits());
+
+    let renyi_pre_cmi = assert_seeded_noise_contract(
+        "Renyi CMI",
+        &renyi_variants,
+        |cfg| renyi_cmi(&vars, &cond, cfg, global, cpu()).unwrap().global,
+        || {
+            renyi_cmi(
+                &pre_cmi_views[..3],
+                &pre_cmi_views[3..],
+                &renyi_default,
+                global,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let renyi_pre_cmi_swapped_cond = renyi_cmi(
+        &pre_cmi_swapped_cond_views[..3],
+        &pre_cmi_swapped_cond_views[3..],
+        &renyi_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let renyi_seeded_cmi_swapped_cond =
+        renyi_cmi(&vars, &[z2.view(), z1.view()], &renyi_seeded, global, cpu())
+            .unwrap()
+            .global;
+    assert_eq!(
+        renyi_seeded_cmi_swapped_cond.to_bits(),
+        renyi_pre_cmi_swapped_cond.to_bits()
+    );
+    assert_ne!(
+        renyi_pre_cmi_swapped_cond.to_bits(),
+        renyi_pre_cmi.to_bits()
+    );
+    let renyi_pre_two = renyi_cmi(
+        &pre_two_views[..2],
+        &pre_two_views[2..],
+        &renyi_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let renyi_seeded_two = renyi_cmi(&[x.view(), y.view()], &cond, &renyi_seeded, global, cpu())
+        .unwrap()
+        .global;
+    assert_eq!(renyi_seeded_two.to_bits(), renyi_pre_two.to_bits());
+
+    let tsallis_default = TsallisConfig::new(3, 0.5).unwrap();
+    let tsallis_zero = tsallis_default.clone().with_noise(0.0, Some(seed)).unwrap();
+    let tsallis_neg_zero = tsallis_default
+        .clone()
+        .with_noise(-0.0, Some(seed))
+        .unwrap();
+    let tsallis_seeded = tsallis_default
+        .clone()
+        .with_noise(level, Some(seed))
+        .unwrap();
+    let tsallis_other = tsallis_default
+        .clone()
+        .with_noise(level, Some(seed + 1))
+        .unwrap();
+    let tsallis_unseeded = tsallis_default.clone().with_noise(level, None).unwrap();
+    let tsallis_variants = NoiseVariants {
+        default: &tsallis_default,
+        zero: [&tsallis_zero, &tsallis_neg_zero],
+        seeded: &tsallis_seeded,
+        other_seed: &tsallis_other,
+        unseeded: &tsallis_unseeded,
+    };
+
+    let tsallis_pre_mi = assert_seeded_noise_contract(
+        "Tsallis MI",
+        &tsallis_variants,
+        |cfg| tsallis_mi(&vars, cfg, global, cpu()).unwrap().global,
+        || {
+            tsallis_mi(&pre_mi_views, &tsallis_default, global, cpu())
+                .unwrap()
+                .global
+        },
+    );
+    let tsallis_pre_mi_swapped = tsallis_mi(&pre_mi_swapped_views, &tsallis_default, global, cpu())
+        .unwrap()
+        .global;
+    let tsallis_seeded_mi_swapped = tsallis_mi(
+        &[w.view(), y.view(), x.view()],
+        &tsallis_seeded,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        tsallis_seeded_mi_swapped.to_bits(),
+        tsallis_pre_mi_swapped.to_bits()
+    );
+    assert_ne!(tsallis_pre_mi_swapped.to_bits(), tsallis_pre_mi.to_bits());
+
+    let tsallis_pre_cmi = assert_seeded_noise_contract(
+        "Tsallis CMI",
+        &tsallis_variants,
+        |cfg| {
+            tsallis_cmi(&vars, &cond, cfg, global, cpu())
+                .unwrap()
+                .global
+        },
+        || {
+            tsallis_cmi(
+                &pre_cmi_views[..3],
+                &pre_cmi_views[3..],
+                &tsallis_default,
+                global,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let tsallis_pre_cmi_swapped_cond = tsallis_cmi(
+        &pre_cmi_swapped_cond_views[..3],
+        &pre_cmi_swapped_cond_views[3..],
+        &tsallis_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let tsallis_seeded_cmi_swapped_cond = tsallis_cmi(
+        &vars,
+        &[z2.view(), z1.view()],
+        &tsallis_seeded,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        tsallis_seeded_cmi_swapped_cond.to_bits(),
+        tsallis_pre_cmi_swapped_cond.to_bits()
+    );
+    assert_ne!(
+        tsallis_pre_cmi_swapped_cond.to_bits(),
+        tsallis_pre_cmi.to_bits()
+    );
+    let tsallis_pre_two = tsallis_cmi(
+        &pre_two_views[..2],
+        &pre_two_views[2..],
+        &tsallis_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let tsallis_seeded_two =
+        tsallis_cmi(&[x.view(), y.view()], &cond, &tsallis_seeded, global, cpu())
+            .unwrap()
+            .global;
+    assert_eq!(tsallis_seeded_two.to_bits(), tsallis_pre_two.to_bits());
+}
+
+#[test]
+fn renyi_tsallis_mi_cmi_noise_overflow_metrics_workers_and_force_cpu() {
+    let global = OutputRequest::GlobalOnly;
+    let huge = Array2::from_elem((4, 1), f64::MAX);
+    assert_noise_overflow(
+        "Renyi MI",
+        |seed| {
+            RenyiConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| renyi_mi(&[huge.view(), huge.view()], cfg, global, cpu()).map(|result| result.global),
+    );
+    assert_noise_overflow(
+        "Renyi CMI",
+        |seed| {
+            RenyiConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            renyi_cmi(
+                &[huge.view(), huge.view()],
+                &[huge.view()],
+                cfg,
+                global,
+                cpu(),
+            )
+            .map(|result| result.global)
+        },
+    );
+    assert_noise_overflow(
+        "Tsallis MI",
+        |seed| {
+            TsallisConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            tsallis_mi(&[huge.view(), huge.view()], cfg, global, cpu()).map(|result| result.global)
+        },
+    );
+    assert_noise_overflow(
+        "Tsallis CMI",
+        |seed| {
+            TsallisConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            tsallis_cmi(
+                &[huge.view(), huge.view()],
+                &[huge.view()],
+                cfg,
+                global,
+                cpu(),
+            )
+            .map(|result| result.global)
+        },
+    );
+
+    let x = lcg_matrix(24, 2, 661);
+    let y = lcg_matrix(24, 1, 673);
+    let w = lcg_matrix(24, 1, 677);
+    let z1 = lcg_matrix(24, 2, 683);
+    let z2 = lcg_matrix(24, 1, 691);
+    let vars = [x.view(), y.view(), w.view()];
+    let cond = [z1.view(), z2.view()];
+    let level = 0.02;
+    let seed = 88;
+    for p in METRICS {
+        let renyi_primary = RenyiConfig::new(3, 0.75)
+            .unwrap()
+            .with_minkowski_p(p)
+            .unwrap()
+            .with_noise(level, Some(seed))
+            .unwrap()
+            .with_force_cpu(true);
+        let renyi_alt = renyi_primary.clone().with_force_cpu(false);
+        assert_policy_and_alt_bits_equal(&renyi_primary, &renyi_alt, |cfg, policy| {
+            renyi_mi(&vars, cfg, global, policy).unwrap().global
+        });
+        assert_policy_and_alt_bits_equal(&renyi_primary, &renyi_alt, |cfg, policy| {
+            renyi_cmi(&vars, &cond, cfg, global, policy).unwrap().global
+        });
+
+        let tsallis_primary = TsallisConfig::new(3, 0.75)
+            .unwrap()
+            .with_minkowski_p(p)
+            .unwrap()
+            .with_noise(level, Some(seed))
+            .unwrap()
+            .with_force_cpu(true);
+        let tsallis_alt = tsallis_primary.clone().with_force_cpu(false);
+        assert_policy_and_alt_bits_equal(&tsallis_primary, &tsallis_alt, |cfg, policy| {
+            tsallis_mi(&vars, cfg, global, policy).unwrap().global
+        });
+        assert_policy_and_alt_bits_equal(&tsallis_primary, &tsallis_alt, |cfg, policy| {
+            tsallis_cmi(&vars, &cond, cfg, global, policy)
+                .unwrap()
+                .global
+        });
+    }
+
+    let mut bad_renyi = RenyiConfig::new(2, 0.5).unwrap();
+    bad_renyi.noise.level = -0.1;
+    assert!(matches!(
+        renyi_mi(&[x.view(), y.view()], &bad_renyi, global, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    assert!(matches!(
+        renyi_cmi(
+            &[x.view(), y.view()],
+            &[z1.view()],
+            &bad_renyi,
+            global,
+            cpu()
+        ),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    let mut bad_tsallis = TsallisConfig::new(2, 0.5).unwrap();
+    bad_tsallis.noise.level = f64::INFINITY;
+    assert!(matches!(
+        tsallis_mi(&[x.view(), y.view()], &bad_tsallis, global, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    assert!(matches!(
+        tsallis_cmi(
+            &[x.view(), y.view()],
+            &[z1.view()],
+            &bad_tsallis,
+            global,
+            cpu()
+        ),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
 }
 
 // ---------------------------------------------------------------------------
