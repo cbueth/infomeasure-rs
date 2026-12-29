@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-28
+## [0.8.0](https://codeberg.org/cbueth/infomeasure-rs/releases/tag/0.8.0) - 2026-12-29
 
 ### ❤️ Thanks to all contributors! ❤️
 
@@ -37,6 +37,7 @@
 
 ### Misc
 
+- fix(expfam): match SciPy Type I zero-radius KSG neighbor counts [[#141](https://codeberg.org/cbueth/infomeasure-rs/pulls/141)]
 - feat(expfam): add runtime KSG and Renyi/Tsallis MI/CMI API [[#138](https://codeberg.org/cbueth/infomeasure-rs/pulls/138)]
 - fix(kernel): align box and Gaussian parity with Python [[#132](https://codeberg.org/cbueth/infomeasure-rs/pulls/132)]
 
