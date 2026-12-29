@@ -16,6 +16,7 @@
 
 ### 📈 Enhancement
 
+- feat(expfam): add seeded runtime noise and generalize Renyi/Tsallis CMI [[#142](https://codeberg.org/cbueth/infomeasure-rs/pulls/142)]
 - feat(composite): add fallible JSD API and harden validation [[#140](https://codeberg.org/cbueth/infomeasure-rs/pulls/140)]
 - feat(expfam): add runtime TE/CTE API for KSG and Renyi/Tsallis [[#139](https://codeberg.org/cbueth/infomeasure-rs/pulls/139)]
 - feat(kernel): add runtime-dimensional kernel measure API [[#133](https://codeberg.org/cbueth/infomeasure-rs/pulls/133)]
