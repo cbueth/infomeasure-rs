@@ -1882,10 +1882,13 @@ fn ksg_marginal_count(
     index: usize,
     eps: f64,
     ksg_type: KsgType,
+    metric: MinkowskiP,
 ) -> usize {
     if ksg_type == KsgType::Type1 {
         if eps > 0.0 {
             counter.count_within_at(index, eps, true).saturating_sub(1)
+        } else if eps == 0.0 && metric.zero_radius_next_down_counts_coincident() {
+            counter.count_within_at(index, 0.0, false)
         } else {
             0
         }
@@ -1899,6 +1902,7 @@ fn marginal_counts(
     n_samples: usize,
     epsilons: &[f64],
     ksg_type: KsgType,
+    metric: MinkowskiP,
 ) -> Result<Vec<f64>, ExpfamError> {
     if counter.sample_count() != n_samples || epsilons.len() != n_samples {
         return Err(ExpfamError::IndexOutOfBounds {
@@ -1913,12 +1917,12 @@ fn marginal_counts(
             break 'counts chunked_map(
                 n_samples,
                 || (),
-                |_, i| ksg_marginal_count(counter, i, epsilons[i], ksg_type) as f64,
+                |_, i| ksg_marginal_count(counter, i, epsilons[i], ksg_type, metric) as f64,
             );
         }
         let mut counts = Vec::with_capacity(n_samples);
         for (i, &eps) in epsilons.iter().enumerate() {
-            counts.push(ksg_marginal_count(counter, i, eps, ksg_type) as f64);
+            counts.push(ksg_marginal_count(counter, i, eps, ksg_type, metric) as f64);
         }
         counts
     };
@@ -1942,6 +1946,7 @@ fn ksg_mi_local(
             rows,
             &epsilons,
             config.ksg_type,
+            metric,
         )?);
     }
 
@@ -1995,9 +2000,21 @@ fn ksg_cmi_local(
     let xz_counter = build_marginal_counter(&xz_views, rows, metric)?;
     let yz_counter = build_marginal_counter(&yz_views, rows, metric)?;
     let z_counter = build_marginal_counter(condition_views, rows, metric)?;
-    let count_xz = marginal_counts(xz_counter.as_ref(), rows, &epsilons, config.ksg_type)?;
-    let count_yz = marginal_counts(yz_counter.as_ref(), rows, &epsilons, config.ksg_type)?;
-    let count_z = marginal_counts(z_counter.as_ref(), rows, &epsilons, config.ksg_type)?;
+    let count_xz = marginal_counts(
+        xz_counter.as_ref(),
+        rows,
+        &epsilons,
+        config.ksg_type,
+        metric,
+    )?;
+    let count_yz = marginal_counts(
+        yz_counter.as_ref(),
+        rows,
+        &epsilons,
+        config.ksg_type,
+        metric,
+    )?;
+    let count_z = marginal_counts(z_counter.as_ref(), rows, &epsilons, config.ksg_type, metric)?;
 
     let ln_base = config.base.ln();
     let inv_ln_base = 1.0 / ln_base;

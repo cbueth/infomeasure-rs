@@ -2022,3 +2022,301 @@ fn tsallis_q1_matches_renyi_alpha1_and_base_scaling() {
     .global;
     assert_close(cmi_tsallis, cmi_renyi, "Tsallis q=1 vs Renyi alpha=1 CMI");
 }
+
+// ---------------------------------------------------------------------------
+// KSG zero-radius / coincident-point parity
+// ---------------------------------------------------------------------------
+
+const ZERO_RADIUS_METRICS: [(f64, f64, f64); 17] = [
+    (1.0, 3.7178571428571425, 1.0),
+    (1.5, 3.7178571428571425, 1.0),
+    (2.0, 0.05119047619047645, -0.8333333333333331),
+    (2.0000000000000004, 3.7178571428571425, 1.0),
+    (2.01, 3.7178571428571425, 1.0),
+    (2.5, 3.7178571428571425, 1.0),
+    (3.0, 0.05119047619047645, -0.8333333333333331),
+    (3.01, 3.7178571428571425, 1.0),
+    (3.5, 3.7178571428571425, 1.0),
+    (4.0, 0.05119047619047645, -0.8333333333333331),
+    (4.5, 3.7178571428571425, 1.0),
+    (5.0, 0.05119047619047645, -0.8333333333333331),
+    (6.0, 0.05119047619047645, -0.8333333333333331),
+    (7.0, 0.05119047619047645, -0.8333333333333331),
+    (10.0, 0.05119047619047645, -0.8333333333333331),
+    (100.0, 0.05119047619047645, -0.8333333333333331),
+    (f64::INFINITY, 3.7178571428571425, 1.0),
+];
+
+const MIXED_ROW_GROUPS: [usize; 8] = [0, 0, 0, 1, 1, 1, 2, 3];
+
+const MIXED_TYPE1_GLOBAL: [(f64, f64, f64); 12] = [
+    (1.0, 3.26875, 1.0),
+    (1.5, 3.26875, 1.0),
+    (2.0, -0.2833333333333331, -0.3749999999999999),
+    (2.0000000000000004, 3.26875, 1.0),
+    (2.5, 3.26875, 1.0),
+    (3.0, -0.2833333333333331, -0.3749999999999999),
+    (4.0, -0.2833333333333331, -0.3749999999999999),
+    (5.0, -0.5124999999999997, -0.6041666666666665),
+    (7.0, -0.2833333333333331, -0.3749999999999999),
+    (10.0, -0.5124999999999997, -0.6041666666666665),
+    (100.0, -0.2833333333333331, -0.3749999999999999),
+    (f64::INFINITY, 3.26875, 1.0),
+];
+
+const MIXED_TYPE2_GLOBAL: [(f64, f64, f64); 12] = [
+    (1.0, -0.5437499999999998, -0.9883928571428571),
+    (1.5, -0.5437499999999998, -0.9883928571428571),
+    (2.0, -0.5437499999999998, -0.9883928571428571),
+    (2.0000000000000004, -0.5437499999999998, -0.9883928571428571),
+    (2.5, -0.5437499999999998, -0.9883928571428571),
+    (3.0, -0.3145833333333332, -0.7592261904761904),
+    (4.0, -0.5437499999999998, -0.9883928571428571),
+    (5.0, -0.5437499999999998, -0.9883928571428571),
+    (7.0, -0.3145833333333332, -0.7592261904761904),
+    (10.0, -0.5437499999999998, -0.9883928571428571),
+    (100.0, -0.5437499999999998, -0.9883928571428571),
+    (f64::INFINITY, -0.5437499999999998, -1.0833333333333333),
+];
+
+#[rustfmt::skip]
+const NC_MI: [f64; 4] = [3.5928571428571425, 3.5928571428571425, 3.5928571428571425, 1.0];
+#[rustfmt::skip]
+const NC_CMI: [f64; 4] = [1.0, 1.0, 1.0, 0.9999999999999999];
+#[rustfmt::skip]
+const INT_MI: [f64; 4] = [-0.5738095238095235, -0.32380952380952355, -0.5738095238095235, 1.0];
+#[rustfmt::skip]
+const INT_CMI: [f64; 4] = [-0.8333333333333331, -0.8333333333333331, 1.0, 0.9999999999999999];
+#[rustfmt::skip]
+const T2_P2_MI: [f64; 4] = [-0.5738095238095235, -0.2404761904761905, -0.5738095238095235, -1.333333333333333];
+#[rustfmt::skip]
+const T2_P2_CMI: [f64; 4] = [-1.0, -1.0, -0.5738095238095237, -1.333333333333333];
+#[rustfmt::skip]
+const T2_INF_CMI: [f64; 4] = [-1.0, -1.0, -1.333333333333333, -1.333333333333333];
+
+type MixedMi = KsgMutualInformation2<3, 2, 1>;
+type MixedCmi = KsgConditionalMutualInformation<2, 1, 2, 5, 4, 3>;
+type ReviewerCmi = KsgConditionalMutualInformation<1, 1, 1, 3, 2, 2>;
+type MixedLocalFixture = (KsgType, f64, f64, &'static [f64; 4], f64, &'static [f64; 4]);
+#[rustfmt::skip]
+const MIXED_LOCAL_FIXTURES: [MixedLocalFixture; 6] = [
+    (KsgType::Type1, 1.5, 3.26875, &NC_MI, 1.0, &NC_CMI),
+    (KsgType::Type1, 2.0, -0.2833333333333331, &INT_MI, -0.3749999999999999, &INT_CMI),
+    (KsgType::Type1, 4.0, -0.2833333333333331, &INT_MI, -0.3749999999999999, &INT_CMI),
+    (KsgType::Type1, f64::INFINITY, 3.26875, &NC_MI, 1.0, &NC_CMI),
+    (KsgType::Type2, 2.0, -0.5437499999999998, &T2_P2_MI, -0.9883928571428571, &T2_P2_CMI),
+    (KsgType::Type2, f64::INFINITY, -0.5437499999999998, &T2_P2_MI, -1.0833333333333333, &T2_INF_CMI),
+];
+
+fn zero_radius_reviewer_blocks() -> (Array2<f64>, Array2<f64>, Array2<f64>) {
+    let x =
+        Array2::from_shape_vec((9, 1), vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0]).unwrap();
+    (x.clone(), x.clone(), x)
+}
+
+fn zero_radius_mixed_blocks() -> (Array2<f64>, Array2<f64>, Array2<f64>) {
+    let x = Array2::from_shape_vec(
+        (8, 2),
+        vec![
+            1., 1., 1., 1., 1., 1., 2., 2., 2., 2., 2., 2., 1., 1., 2., 2.,
+        ],
+    )
+    .unwrap();
+    let y = Array2::from_shape_vec((8, 1), vec![10., 10., 10., 20., 20., 20., 10., 25.]).unwrap();
+    let z = Array2::from_shape_vec(
+        (8, 2),
+        vec![
+            1., 1., 1., 1., 1., 1., 2., 2., 2., 2., 2., 2., 1., 2., 2., 2.,
+        ],
+    )
+    .unwrap();
+    (x, y, z)
+}
+
+fn zero_radius_config(ksg_type: KsgType, metric: MinkowskiP) -> KsgConfig {
+    KsgConfig::new(2)
+        .unwrap()
+        .with_type(ksg_type)
+        .with_metric(metric)
+        .unwrap()
+}
+
+fn check_scalar(global: f64, local: &Array1<f64>, expected: f64, tag: &str) {
+    assert_close(global, expected, tag);
+    assert_locals_close(local, &vec![expected; local.len()], tag);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assert_zero_radius_scalar(
+    x: &Array2<f64>,
+    y: &Array2<f64>,
+    z: &Array2<f64>,
+    ksg_type: KsgType,
+    metric: MinkowskiP,
+    mi_expected: f64,
+    cmi_expected: f64,
+    tag: &str,
+) {
+    let cfg = zero_radius_config(ksg_type, metric);
+    let output = OutputRequest::LocalAndGlobal;
+    let mi = ksg_mi(&[x.view(), y.view()], &cfg, output, cpu()).unwrap();
+    check_scalar(mi.global, mi.local.as_ref().unwrap(), mi_expected, tag);
+    let const_mi = KsgMutualInformation2::<2, 1, 1>::new(&[x.clone(), y.clone()], 2, 0.0)
+        .with_type(ksg_type)
+        .with_metric(metric);
+    check_scalar(
+        const_mi.global_value(),
+        &const_mi.local_values(),
+        mi_expected,
+        tag,
+    );
+    let cmi = ksg_cmi(&[x.view(), y.view()], &[z.view()], &cfg, output, cpu()).unwrap();
+    check_scalar(cmi.global, cmi.local.as_ref().unwrap(), cmi_expected, tag);
+    let const_cmi = ReviewerCmi::new(&[x.clone(), y.clone()], z, 2, 0.0)
+        .with_type(ksg_type)
+        .with_metric(metric);
+    check_scalar(
+        const_cmi.global_value(),
+        &const_cmi.local_values(),
+        cmi_expected,
+        tag,
+    );
+}
+
+fn mixed_grouped_locals(groups: &[f64; 4]) -> [f64; 8] {
+    MIXED_ROW_GROUPS.map(|group| groups[group])
+}
+
+#[test]
+fn ksg_type1_zero_radius_reviewer_duplicates_match_python() {
+    let (x, y, z) = zero_radius_reviewer_blocks();
+    for &(p, mi_expected, cmi_expected) in &ZERO_RADIUS_METRICS {
+        let metric = MinkowskiP::try_new(p).unwrap();
+        let tag = format!("zero-radius p={p}");
+        assert_zero_radius_scalar(
+            &x,
+            &y,
+            &z,
+            KsgType::Type1,
+            metric,
+            mi_expected,
+            cmi_expected,
+            &tag,
+        );
+    }
+}
+
+#[test]
+fn ksg_type2_zero_radius_duplicates_stay_unchanged() {
+    let (x, y, z) = zero_radius_reviewer_blocks();
+    for &(p, _, _) in &MIXED_TYPE1_GLOBAL {
+        let metric = MinkowskiP::try_new(p).unwrap();
+        let tag = format!("Type II zero-radius p={p}");
+        assert_zero_radius_scalar(
+            &x,
+            &y,
+            &z,
+            KsgType::Type2,
+            metric,
+            0.21785714285714253,
+            -1.0,
+            &tag,
+        );
+    }
+}
+
+#[test]
+fn ksg_zero_radius_mixed_duplicate_groups_match_python() {
+    let (x, y, z) = zero_radius_mixed_blocks();
+    let z0 = z.slice(s![.., 0..1]).to_owned();
+    let z1 = z.slice(s![.., 1..2]).to_owned();
+    let cond = [z0.view(), z1.view()];
+    let output = OutputRequest::LocalAndGlobal;
+    for &(ksg_type, p, mi_global, mi_groups, cmi_global, cmi_groups) in &MIXED_LOCAL_FIXTURES {
+        let metric = MinkowskiP::try_new(p).unwrap();
+        let cfg = zero_radius_config(ksg_type, metric);
+        let tag = format!("mixed p={p} {ksg_type:?}");
+        let mi_locals = mixed_grouped_locals(mi_groups);
+        let mi = ksg_mi(&[x.view(), y.view()], &cfg, output, cpu()).unwrap();
+        assert_close(mi.global, mi_global, &tag);
+        assert_locals_close(mi.local.as_ref().unwrap(), &mi_locals, &tag);
+        let const_mi = MixedMi::new(&[x.clone(), y.clone()], 2, 0.0)
+            .with_type(ksg_type)
+            .with_metric(metric);
+        assert_close(const_mi.global_value(), mi_global, &tag);
+        assert_locals_close(&const_mi.local_values(), &mi_locals, &tag);
+        let cmi_locals = mixed_grouped_locals(cmi_groups);
+        let cmi = ksg_cmi(&[x.view(), y.view()], &cond, &cfg, output, cpu()).unwrap();
+        assert_close(cmi.global, cmi_global, &tag);
+        assert_locals_close(cmi.local.as_ref().unwrap(), &cmi_locals, &tag);
+        let cmi_single = ksg_cmi(&[x.view(), y.view()], &[z.view()], &cfg, output, cpu()).unwrap();
+        assert_eq!(cmi_single, cmi, "{tag} single vs split condition blocks");
+        let const_cmi = MixedCmi::new(&[x.clone(), y.clone()], &z, 2, 0.0)
+            .with_type(ksg_type)
+            .with_metric(metric);
+        assert_close(const_cmi.global_value(), cmi_global, &tag);
+        assert_locals_close(&const_cmi.local_values(), &cmi_locals, &tag);
+    }
+}
+
+#[test]
+fn ksg_zero_radius_mixed_global_matrix_matches_python() {
+    let (x, y, z) = zero_radius_mixed_blocks();
+    let z0 = z.slice(s![.., 0..1]).to_owned();
+    let z1 = z.slice(s![.., 1..2]).to_owned();
+    let cond = [z0.view(), z1.view()];
+    let global = OutputRequest::GlobalOnly;
+    for (ksg_type, table) in [
+        (KsgType::Type1, &MIXED_TYPE1_GLOBAL[..]),
+        (KsgType::Type2, &MIXED_TYPE2_GLOBAL[..]),
+    ] {
+        for &(p, mi_global, cmi_global) in table {
+            let metric = MinkowskiP::try_new(p).unwrap();
+            let cfg = zero_radius_config(ksg_type, metric);
+            let tag = format!("mixed global p={p} {ksg_type:?}");
+            let mi = ksg_mi(&[x.view(), y.view()], &cfg, global, cpu()).unwrap();
+            assert_close(mi.global, mi_global, &tag);
+            let const_mi = MixedMi::new(&[x.clone(), y.clone()], 2, 0.0)
+                .with_type(ksg_type)
+                .with_metric(metric);
+            assert_close(const_mi.global_value(), mi_global, &tag);
+            let cmi = ksg_cmi(&[x.view(), y.view()], &cond, &cfg, global, cpu()).unwrap();
+            assert_close(cmi.global, cmi_global, &tag);
+            let const_cmi = MixedCmi::new(&[x.clone(), y.clone()], &z, 2, 0.0)
+                .with_type(ksg_type)
+                .with_metric(metric);
+            assert_close(const_cmi.global_value(), cmi_global, &tag);
+        }
+    }
+}
+
+// Noise breaks exact duplicates so these cases exercise non-zero-radius parity.
+#[test]
+fn ksg_noise_on_duplicate_blocks_matches_pre_noised_const_estimators() {
+    let (x, y, z) = zero_radius_mixed_blocks();
+    let (level, seed) = (0.05, 2026);
+    let noisy_mi = pre_noise_blocks(&[&x, &y], level, seed);
+    let noisy_cmi = pre_noise_blocks(&[&x, &y, &z], level, seed);
+    let metric = MinkowskiP::TWO;
+    let cfg = zero_radius_config(KsgType::Type1, metric)
+        .with_noise(level, Some(seed))
+        .unwrap();
+    let output = OutputRequest::LocalAndGlobal;
+    let mi = ksg_mi(&[x.view(), y.view()], &cfg, output, cpu()).unwrap();
+    let want_mi = MixedMi::new(&noisy_mi, 2, 0.0)
+        .with_type(KsgType::Type1)
+        .with_metric(metric);
+    assert_eq!(mi.global.to_bits(), want_mi.global_value().to_bits());
+    assert_eq!(mi.local, Some(want_mi.local_values()));
+    let cmi = ksg_cmi(&[x.view(), y.view()], &[z.view()], &cfg, output, cpu()).unwrap();
+    let want_cmi = MixedCmi::new(
+        &[noisy_cmi[0].clone(), noisy_cmi[1].clone()],
+        &noisy_cmi[2],
+        2,
+        0.0,
+    )
+    .with_type(KsgType::Type1)
+    .with_metric(metric);
+    assert_eq!(cmi.global.to_bits(), want_cmi.global_value().to_bits());
+    assert_eq!(cmi.local, Some(want_cmi.local_values()));
+}
