@@ -6,6 +6,10 @@
 
 //! Tests for the runtime-dimensional exponential-family entropy API.
 
+use super::runtime_support::{
+    NoiseVariants, assert_noise_overflow, assert_policy_and_alt_bits_equal,
+    assert_seeded_noise_contract, pre_noise_blocks, views,
+};
 use approx::assert_abs_diff_eq;
 use infomeasure::estimators::KsgType;
 use infomeasure::estimators::approaches::MinkowskiP;
@@ -327,6 +331,12 @@ fn runtime_config_validation_is_structured_without_panics() {
         );
     }
 
+    assert_eq!(NoiseConfig::none(), NoiseConfig::default());
+    assert_eq!(RenyiConfig::new(2, 0.5).unwrap().noise, NoiseConfig::none());
+    assert_eq!(
+        TsallisConfig::new(2, 0.5).unwrap().noise,
+        NoiseConfig::none()
+    );
     for level in [-1e-3, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(matches!(
             NoiseConfig::new(level, Some(1)),
@@ -336,9 +346,53 @@ fn runtime_config_validation_is_structured_without_panics() {
             KlConfig::new(2).unwrap().with_noise(level, None),
             Err(ExpfamError::InvalidNoise { .. })
         ));
+        assert!(matches!(
+            RenyiConfig::new(2, 0.5).unwrap().with_noise(level, None),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
+        assert!(matches!(
+            TsallisConfig::new(2, 0.5).unwrap().with_noise(level, None),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
+        assert!(matches!(
+            TsallisConfig::new(2, 1.0)
+                .unwrap()
+                .with_noise(level, Some(9)),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
     }
     assert!(NoiseConfig::new(0.0, None).is_ok());
+    assert!(NoiseConfig::new(-0.0, Some(7)).unwrap().validate().is_ok());
     assert_eq!(NoiseConfig::seeded(0.1, 42).unwrap().seed, Some(42));
+    let custom_noise = NoiseConfig::seeded(0.02, 13).unwrap();
+    assert_eq!(
+        RenyiConfig::new(2, 0.5)
+            .unwrap()
+            .with_noise_config(custom_noise)
+            .unwrap()
+            .noise,
+        custom_noise
+    );
+    assert_eq!(
+        TsallisConfig::new(2, 0.5)
+            .unwrap()
+            .with_noise_config(custom_noise)
+            .unwrap()
+            .noise,
+        custom_noise
+    );
+    let mut bad_noise_renyi = RenyiConfig::new(2, 0.5).unwrap();
+    bad_noise_renyi.noise.level = -0.5;
+    assert!(matches!(
+        bad_noise_renyi.validate(),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    let mut bad_noise_tsallis = TsallisConfig::new(2, 0.5).unwrap();
+    bad_noise_tsallis.noise.level = f64::NAN;
+    assert!(matches!(
+        bad_noise_tsallis.validate(),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
 
     for p in [f64::NAN, 0.0, 0.5, 0.999, -1.0, f64::NEG_INFINITY] {
         assert!(matches!(
@@ -1877,4 +1931,339 @@ fn force_cpu_propagates_and_falls_back_consistently_below_gpu_gates() {
     for p in [1.0, 1.5, 3.0] {
         assert!(!MinkowskiP::new(p).gpu_supported());
     }
+}
+
+#[test]
+fn renyi_tsallis_entropy_and_cross_noise_zero_seeded_and_pre_noise() {
+    let a = lcg_matrix(24, 1, 401);
+    let b = lcg_matrix(24, 2, 409);
+    let p_a = lcg_matrix(18, 1, 419);
+    let p_b = lcg_matrix(18, 1, 421);
+    let q_a = lcg_matrix(22, 1, 431);
+    let q_b = lcg_matrix(22, 1, 433);
+    let level = 0.03;
+    let seed = 2026;
+    let global = OutputRequest::GlobalOnly;
+
+    let pre_entropy = pre_noise_blocks(&[&a, &b], level, seed);
+    let pre_entropy_views = views(&pre_entropy);
+    let pre_entropy_swapped = pre_noise_blocks(&[&b, &a], level, seed);
+    let pre_entropy_swapped_views = views(&pre_entropy_swapped);
+    let pre_cross = pre_noise_blocks(&[&p_a, &p_b, &q_a, &q_b], level, seed);
+    let pre_cross_views = views(&pre_cross);
+    let pre_cross_swapped = pre_noise_blocks(&[&p_b, &p_a, &q_a, &q_b], level, seed);
+    let pre_cross_swapped_views = views(&pre_cross_swapped);
+
+    let renyi_default = RenyiConfig::new(3, 0.75).unwrap();
+    let renyi_zero = renyi_default.clone().with_noise(0.0, Some(seed)).unwrap();
+    let renyi_neg_zero = renyi_default.clone().with_noise(-0.0, Some(seed)).unwrap();
+    let renyi_seeded = renyi_default.clone().with_noise(level, Some(seed)).unwrap();
+    let renyi_other = renyi_default
+        .clone()
+        .with_noise(level, Some(seed + 1))
+        .unwrap();
+    let renyi_unseeded = renyi_default.clone().with_noise(level, None).unwrap();
+    let renyi_variants = NoiseVariants {
+        default: &renyi_default,
+        zero: [&renyi_zero, &renyi_neg_zero],
+        seeded: &renyi_seeded,
+        other_seed: &renyi_other,
+        unseeded: &renyi_unseeded,
+    };
+
+    let renyi_pre_entropy = assert_seeded_noise_contract(
+        "Renyi entropy",
+        &renyi_variants,
+        |cfg| {
+            renyi_entropy(&[a.view(), b.view()], cfg, global, cpu())
+                .unwrap()
+                .global
+        },
+        || {
+            renyi_entropy(&pre_entropy_views, &renyi_default, global, cpu())
+                .unwrap()
+                .global
+        },
+    );
+    let renyi_pre_entropy_swapped =
+        renyi_entropy(&pre_entropy_swapped_views, &renyi_default, global, cpu())
+            .unwrap()
+            .global;
+    let renyi_seeded_swapped = renyi_entropy(&[b.view(), a.view()], &renyi_seeded, global, cpu())
+        .unwrap()
+        .global;
+    assert_eq!(
+        renyi_seeded_swapped.to_bits(),
+        renyi_pre_entropy_swapped.to_bits()
+    );
+    assert_ne!(
+        renyi_pre_entropy_swapped.to_bits(),
+        renyi_pre_entropy.to_bits()
+    );
+
+    let renyi_pre_cross = assert_seeded_noise_contract(
+        "Renyi cross entropy",
+        &renyi_variants,
+        |cfg| {
+            renyi_cross_entropy(
+                &[p_a.view(), p_b.view()],
+                &[q_a.view(), q_b.view()],
+                cfg,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+        || {
+            renyi_cross_entropy(
+                &pre_cross_views[..2],
+                &pre_cross_views[2..],
+                &renyi_default,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let renyi_pre_cross_swapped = renyi_cross_entropy(
+        &pre_cross_swapped_views[..2],
+        &pre_cross_swapped_views[2..],
+        &renyi_default,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let renyi_seeded_cross_swapped = renyi_cross_entropy(
+        &[p_b.view(), p_a.view()],
+        &[q_a.view(), q_b.view()],
+        &renyi_seeded,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        renyi_seeded_cross_swapped.to_bits(),
+        renyi_pre_cross_swapped.to_bits()
+    );
+    assert_ne!(renyi_pre_cross_swapped.to_bits(), renyi_pre_cross.to_bits());
+
+    let tsallis_default = TsallisConfig::new(3, 0.5).unwrap();
+    let tsallis_zero = tsallis_default.clone().with_noise(0.0, Some(seed)).unwrap();
+    let tsallis_neg_zero = tsallis_default
+        .clone()
+        .with_noise(-0.0, Some(seed))
+        .unwrap();
+    let tsallis_seeded = tsallis_default
+        .clone()
+        .with_noise(level, Some(seed))
+        .unwrap();
+    let tsallis_other = tsallis_default
+        .clone()
+        .with_noise(level, Some(seed + 1))
+        .unwrap();
+    let tsallis_unseeded = tsallis_default.clone().with_noise(level, None).unwrap();
+    let tsallis_variants = NoiseVariants {
+        default: &tsallis_default,
+        zero: [&tsallis_zero, &tsallis_neg_zero],
+        seeded: &tsallis_seeded,
+        other_seed: &tsallis_other,
+        unseeded: &tsallis_unseeded,
+    };
+
+    let tsallis_pre_entropy = assert_seeded_noise_contract(
+        "Tsallis entropy",
+        &tsallis_variants,
+        |cfg| {
+            tsallis_entropy(&[a.view(), b.view()], cfg, global, cpu())
+                .unwrap()
+                .global
+        },
+        || {
+            tsallis_entropy(&pre_entropy_views, &tsallis_default, global, cpu())
+                .unwrap()
+                .global
+        },
+    );
+    let tsallis_pre_entropy_swapped =
+        tsallis_entropy(&pre_entropy_swapped_views, &tsallis_default, global, cpu())
+            .unwrap()
+            .global;
+    let tsallis_seeded_swapped =
+        tsallis_entropy(&[b.view(), a.view()], &tsallis_seeded, global, cpu())
+            .unwrap()
+            .global;
+    assert_eq!(
+        tsallis_seeded_swapped.to_bits(),
+        tsallis_pre_entropy_swapped.to_bits()
+    );
+    assert_ne!(
+        tsallis_pre_entropy_swapped.to_bits(),
+        tsallis_pre_entropy.to_bits()
+    );
+
+    let tsallis_pre_cross = assert_seeded_noise_contract(
+        "Tsallis cross entropy",
+        &tsallis_variants,
+        |cfg| {
+            tsallis_cross_entropy(
+                &[p_a.view(), p_b.view()],
+                &[q_a.view(), q_b.view()],
+                cfg,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+        || {
+            tsallis_cross_entropy(
+                &pre_cross_views[..2],
+                &pre_cross_views[2..],
+                &tsallis_default,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let tsallis_pre_cross_swapped = tsallis_cross_entropy(
+        &pre_cross_swapped_views[..2],
+        &pre_cross_swapped_views[2..],
+        &tsallis_default,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let tsallis_seeded_cross_swapped = tsallis_cross_entropy(
+        &[p_b.view(), p_a.view()],
+        &[q_a.view(), q_b.view()],
+        &tsallis_seeded,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        tsallis_seeded_cross_swapped.to_bits(),
+        tsallis_pre_cross_swapped.to_bits()
+    );
+    assert_ne!(
+        tsallis_pre_cross_swapped.to_bits(),
+        tsallis_pre_cross.to_bits()
+    );
+}
+
+#[test]
+fn renyi_tsallis_noise_overflow_metrics_workers_and_force_cpu() {
+    let global = OutputRequest::GlobalOnly;
+    let huge = array![[f64::MAX], [f64::MAX]];
+    assert_noise_overflow(
+        "Renyi entropy",
+        |seed| {
+            RenyiConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| renyi_entropy(&[huge.view()], cfg, global, cpu()).map(|result| result.global),
+    );
+    assert_noise_overflow(
+        "Renyi cross entropy",
+        |seed| {
+            RenyiConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            renyi_cross_entropy(&[huge.view()], &[huge.view()], cfg, cpu())
+                .map(|result| result.global)
+        },
+    );
+    assert_noise_overflow(
+        "Tsallis entropy",
+        |seed| {
+            TsallisConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| tsallis_entropy(&[huge.view()], cfg, global, cpu()).map(|result| result.global),
+    );
+    assert_noise_overflow(
+        "Tsallis cross entropy",
+        |seed| {
+            TsallisConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            tsallis_cross_entropy(&[huge.view()], &[huge.view()], cfg, cpu())
+                .map(|result| result.global)
+        },
+    );
+
+    let data = lcg_matrix(18, 2, 443);
+    let reference = lcg_matrix(20, 2, 449);
+    let level = 0.02;
+    let seed = 77;
+    for p in METRICS {
+        let renyi_primary = RenyiConfig::new(3, 0.75)
+            .unwrap()
+            .with_minkowski_p(p)
+            .unwrap()
+            .with_noise(level, Some(seed))
+            .unwrap()
+            .with_force_cpu(true);
+        let renyi_alt = renyi_primary.clone().with_force_cpu(false);
+        assert_policy_and_alt_bits_equal(&renyi_primary, &renyi_alt, |cfg, policy| {
+            renyi_entropy(&[data.view()], cfg, global, policy)
+                .unwrap()
+                .global
+        });
+        assert_policy_and_alt_bits_equal(&renyi_primary, &renyi_alt, |cfg, policy| {
+            renyi_cross_entropy(&[data.view()], &[reference.view()], cfg, policy)
+                .unwrap()
+                .global
+        });
+
+        let tsallis_primary = TsallisConfig::new(3, 0.75)
+            .unwrap()
+            .with_minkowski_p(p)
+            .unwrap()
+            .with_noise(level, Some(seed))
+            .unwrap()
+            .with_force_cpu(true);
+        let tsallis_alt = tsallis_primary.clone().with_force_cpu(false);
+        assert_policy_and_alt_bits_equal(&tsallis_primary, &tsallis_alt, |cfg, policy| {
+            tsallis_entropy(&[data.view()], cfg, global, policy)
+                .unwrap()
+                .global
+        });
+        assert_policy_and_alt_bits_equal(&tsallis_primary, &tsallis_alt, |cfg, policy| {
+            tsallis_cross_entropy(&[data.view()], &[reference.view()], cfg, policy)
+                .unwrap()
+                .global
+        });
+    }
+
+    let mut bad_renyi = RenyiConfig::new(2, 0.5).unwrap();
+    bad_renyi.noise.level = -0.1;
+    assert!(matches!(
+        renyi_entropy(&[data.view()], &bad_renyi, global, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    assert!(matches!(
+        renyi_cross_entropy(&[data.view()], &[reference.view()], &bad_renyi, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    let mut bad_tsallis = TsallisConfig::new(2, 0.5).unwrap();
+    bad_tsallis.noise.level = f64::INFINITY;
+    assert!(matches!(
+        tsallis_entropy(&[data.view()], &bad_tsallis, global, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    assert!(matches!(
+        tsallis_cross_entropy(&[data.view()], &[reference.view()], &bad_tsallis, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
 }

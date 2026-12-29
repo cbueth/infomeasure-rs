@@ -40,9 +40,11 @@
 //! blocks (at least two, combined joint dimension at most [`MAX_DIMENSION`]).
 //! KSG CMI takes exactly two data variable blocks plus condition blocks.
 //! Rényi/Tsallis MI uses the same entropy-summation formula as the core
-//! 2..=6 variable const estimators generalized to any `>= 2` variable blocks,
-//! and their CMI takes two data variables and arbitrary condition blocks
-//! combined into one conditioning space.
+//! 2..=6 variable const estimators generalized to any `>= 2` variable blocks.
+//! Rényi/Tsallis CMI similarly accepts any `>= 2` data variable blocks and one
+//! or more condition blocks combined into one conditioning space `Z`, using
+//! the Python entropy-combination formula `sum_i H(X_i, Z) - H(X_1, ..., X_m,
+//! Z) - H(Z)`. KSG CMI keeps its two-data-variable semantics.
 //!
 //! ## Transfer entropy embedding
 //!
@@ -97,24 +99,34 @@
 //! global-only, and cross-entropy never returns locals. Requesting unsupported
 //! locals returns [`ExpfamError::LocalValuesUnsupported`].
 //!
-//! ## Noise policy (KL and KSG)
+//! ## Noise policy
 //!
-//! KL and KSG measures take a [`NoiseConfig`] with a non-negative finite level
-//! and an optional scalar seed. When the level is zero (the default, and the
-//! required setting when Python pre-generates noise), no native noise is added.
+//! Every runtime measure family takes a [`NoiseConfig`] with a non-negative
+//! finite level and an optional scalar seed (default level `0.0`, seed
+//! `None`). When the level is zero or negative zero (including when Python
+//! pre-generates noise), no native noise is added and no RNG is initialized.
 //! When the level is positive, Gaussian noise is added once per input
 //! coordinate at measure entry — before concatenation/embedding and before any
-//! neighbor search, in variable-block order and then condition-block order for
-//! CMI, and in source-block, destination-block, then condition-block order for
-//! TE/CTE — using a deterministic native RNG seeded from the optional scalar
-//! seed. A seeded call is reproducible bit-for-bit. Without a seed a fresh
-//! system RNG is used. The const engines are built with zero noise internally
-//! so noise can never be applied twice. The Rényi/Tsallis runtime entry points
-//! intentionally expose no native noise configuration (consistent with their
-//! C1a/C1b runtime API): Python exposes `noise_level` and pre-generates noise
-//! before passing data, so bindings pass already-noised data with zero native
-//! noise. Native RNG sequences are not expected to match NumPy bit-for-bit.
-//! Statistical parity remains Python-owned.
+//! neighbor search — using a deterministic native RNG seeded from the optional
+//! scalar seed. A seeded call is reproducible bit-for-bit. Without a seed a
+//! fresh system RNG is used. Native RNG sequences are not expected to match
+//! NumPy bit-for-bit.
+//!
+//! Noise ordering matches the Python calculation order. Multi-block inputs are
+//! processed in block order and row-major within each block, where a Python
+//! top-level array is passed by bindings as one block. MI and CMI apply one
+//! noise stage to all data variable blocks in order and then all condition
+//! blocks in order before any entropy space is built. Entropy and
+//! joint-entropy apply one stage to the variable blocks in order.
+//! Cross-entropy uses one RNG stage for the query P blocks in order and then
+//! the reference Q blocks in order. TE and CTE apply one stage to the source
+//! blocks, then destination blocks, then condition blocks before embedding, so
+//! overlapping histories reuse the same noisy raw time samples. Internal
+//! entropy sub-estimates and embedded CMI calls use clean zero-noise configs
+//! and the const engines are built with zero noise internally so noise is
+//! never applied twice. The default zero noise leaves every measure bitwise
+//! identical to its previous no-noise path. Statistical parity remains
+//! Python-owned.
 //!
 //! ## Validation and errors
 //!
@@ -149,9 +161,10 @@
 //! spaces use the same generalized KSG CMI or Rényi/Tsallis CMI engines.
 //!
 //! Performance note: CMI currently evaluates its entropy spaces / marginal
-//! counting passes separately (Rényi/Tsallis four entropy sub-estimates, KSG
-//! three marginal count passes). A fused single-pass CMI implementation is a
-//! future performance follow-up that would not change this API or its values.
+//! counting passes separately (Rényi/Tsallis per-variable, joint and condition
+//! entropy sub-estimates, KSG three marginal count passes). A fused
+//! single-pass CMI implementation is a future performance follow-up that would
+//! not change this API or its values.
 
 use super::kozachenko_leonenko::KozachenkoLeonenkoEntropy;
 use super::ksg::SortedSpace;
@@ -492,9 +505,11 @@ impl fmt::Display for ExpfamError {
 
 impl std::error::Error for ExpfamError {}
 
-/// Native Gaussian noise configuration for KL and KSG runtime measures.
+/// Native Gaussian noise configuration for KL, KSG, Rényi and Tsallis runtime
+/// measures.
 ///
-/// `level == 0.0` disables native noise entirely (the default). A positive
+/// `level == 0.0` (including negative zero) disables native noise entirely and
+/// does not initialize an RNG, regardless of `seed` (the default). A positive
 /// finite level adds Gaussian noise with standard deviation `level` once per
 /// input coordinate at measure entry, using a deterministic native RNG seeded
 /// from `seed` when provided. When Python has already pre-generated noise, use
@@ -883,6 +898,8 @@ pub struct RenyiConfig {
     pub base: f64,
     /// Minkowski metric (default Euclidean, matching the core Rényi estimator).
     pub metric: MinkowskiP,
+    /// Native noise configuration (default zero).
+    pub noise: NoiseConfig,
     /// Bypass the GPU kNN tier even when the `gpu` feature is enabled.
     pub force_cpu: bool,
     /// Source history length for TE/CTE (`>= 1` when used, default `1`,
@@ -901,7 +918,7 @@ pub struct RenyiConfig {
 
 impl RenyiConfig {
     /// Create a validated Rényi configuration with core defaults (natural log,
-    /// Euclidean metric, GPU eligible, unit histories/step).
+    /// Euclidean metric, zero noise, GPU eligible, unit histories/step).
     ///
     /// # Errors
     ///
@@ -913,6 +930,7 @@ impl RenyiConfig {
             alpha,
             base: std::f64::consts::E,
             metric: MinkowskiP::TWO,
+            noise: NoiseConfig::none(),
             force_cpu: false,
             src_hist_len: 1,
             dest_hist_len: 1,
@@ -959,6 +977,27 @@ impl RenyiConfig {
         Ok(self)
     }
 
+    /// Set native noise level and optional scalar seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpfamError::InvalidNoise`] for negative or non-finite levels.
+    pub fn with_noise(mut self, level: f64, seed: Option<u64>) -> Result<Self, ExpfamError> {
+        self.noise = NoiseConfig::new(level, seed)?;
+        Ok(self)
+    }
+
+    /// Set the native noise configuration directly.
+    ///
+    /// # Errors
+    ///
+    /// Validates the supplied noise configuration.
+    pub fn with_noise_config(mut self, noise: NoiseConfig) -> Result<Self, ExpfamError> {
+        noise.validate()?;
+        self.noise = noise;
+        Ok(self)
+    }
+
     /// Set whether to bypass the GPU kNN tier.
     pub fn with_force_cpu(mut self, force_cpu: bool) -> Self {
         self.force_cpu = force_cpu;
@@ -997,12 +1036,14 @@ impl RenyiConfig {
     ///
     /// # Errors
     ///
-    /// Returns a structured error for invalid `k`, `alpha`, base or metric.
+    /// Returns a structured error for invalid `k`, `alpha`, base, metric or
+    /// noise.
     pub fn validate(&self) -> Result<(), ExpfamError> {
         validate_k(self.k)?;
         validate_alpha(self.alpha)?;
         validate_base(self.base)?;
         validate_metric(self.metric)?;
+        self.noise.validate()?;
         Ok(())
     }
 }
@@ -1039,6 +1080,8 @@ pub struct TsallisConfig {
     pub base: f64,
     /// Minkowski metric (default Euclidean, matching the core Tsallis estimator).
     pub metric: MinkowskiP,
+    /// Native noise configuration (default zero).
+    pub noise: NoiseConfig,
     /// Bypass the GPU kNN tier even when the `gpu` feature is enabled.
     pub force_cpu: bool,
     /// Source history length for TE/CTE (`>= 1` when used, default `1`,
@@ -1057,7 +1100,7 @@ pub struct TsallisConfig {
 
 impl TsallisConfig {
     /// Create a validated Tsallis configuration with core defaults (natural
-    /// log, Euclidean metric, GPU eligible, unit histories/step).
+    /// log, Euclidean metric, zero noise, GPU eligible, unit histories/step).
     ///
     /// # Errors
     ///
@@ -1069,6 +1112,7 @@ impl TsallisConfig {
             q,
             base: std::f64::consts::E,
             metric: MinkowskiP::TWO,
+            noise: NoiseConfig::none(),
             force_cpu: false,
             src_hist_len: 1,
             dest_hist_len: 1,
@@ -1118,6 +1162,27 @@ impl TsallisConfig {
         Ok(self)
     }
 
+    /// Set native noise level and optional scalar seed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExpfamError::InvalidNoise`] for negative or non-finite levels.
+    pub fn with_noise(mut self, level: f64, seed: Option<u64>) -> Result<Self, ExpfamError> {
+        self.noise = NoiseConfig::new(level, seed)?;
+        Ok(self)
+    }
+
+    /// Set the native noise configuration directly.
+    ///
+    /// # Errors
+    ///
+    /// Validates the supplied noise configuration.
+    pub fn with_noise_config(mut self, noise: NoiseConfig) -> Result<Self, ExpfamError> {
+        noise.validate()?;
+        self.noise = noise;
+        Ok(self)
+    }
+
     /// Set whether to bypass the GPU kNN tier.
     pub fn with_force_cpu(mut self, force_cpu: bool) -> Self {
         self.force_cpu = force_cpu;
@@ -1153,12 +1218,13 @@ impl TsallisConfig {
 
     /// Validate the core configuration fields, with branch-dependent base
     /// checking (embedding fields are validated by the TE/CTE entry points and
-    /// ignored by MI/CMI).
+    /// ignored by MI/CMI). Noise is validated for every `q`, independent of
+    /// the base branch.
     ///
     /// # Errors
     ///
-    /// Returns a structured error for invalid `k`, `q`, metric, or (only when
-    /// `q == 1.0`) base.
+    /// Returns a structured error for invalid `k`, `q`, metric, noise, or
+    /// (only when `q == 1.0`) base.
     pub fn validate(&self) -> Result<(), ExpfamError> {
         validate_k(self.k)?;
         validate_q(self.q)?;
@@ -1166,6 +1232,7 @@ impl TsallisConfig {
             validate_base(self.base)?;
         }
         validate_metric(self.metric)?;
+        self.noise.validate()?;
         Ok(())
     }
 }
@@ -1417,12 +1484,10 @@ fn validate_condition_blocks(
     Ok(())
 }
 
-fn validate_cmi_layout(
+fn validate_cmi_spaces(
     variables: &[ArrayView2<'_, f64>],
     condition: &[ArrayView2<'_, f64>],
 ) -> Result<ValidatedBlocks, ExpfamError> {
-    validate_exact_variables(variables, 2)?;
-    validate_condition_blocks(condition, 1)?;
     let var_valid = validate_blocks_unbounded(variables, 2)?;
     let cond_valid = validate_blocks_unbounded(condition, 1)?;
     if var_valid.rows != cond_valid.rows {
@@ -1442,6 +1507,29 @@ fn validate_cmi_layout(
         rows: var_valid.rows,
         cols: total,
     })
+}
+
+fn validate_cmi_layout(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+) -> Result<ValidatedBlocks, ExpfamError> {
+    validate_exact_variables(variables, 2)?;
+    validate_condition_blocks(condition, 1)?;
+    validate_cmi_spaces(variables, condition)
+}
+
+fn validate_generalized_cmi_layout(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+) -> Result<ValidatedBlocks, ExpfamError> {
+    if variables.len() < 2 {
+        return Err(ExpfamError::TooFewVariables {
+            minimum: 2,
+            actual: variables.len(),
+        });
+    }
+    validate_condition_blocks(condition, 1)?;
+    validate_cmi_spaces(variables, condition)
 }
 
 fn validate_self_k(k: usize, rows: usize) -> Result<(), ExpfamError> {
@@ -2471,13 +2559,16 @@ pub fn kl_cross_entropy(
 ///
 /// Global-only; local values are not implemented (matching the core/Python
 /// Rényi estimator) and [`OutputRequest::LocalAndGlobal`] returns
-/// [`ExpfamError::LocalValuesUnsupported`].
+/// [`ExpfamError::LocalValuesUnsupported`]. Native noise (when enabled) is
+/// applied once at measure entry in variable-block order and row-major within
+/// each block before the density space is built.
 ///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks, mismatched rows, non-finite values, dimensions above
-/// [`MAX_DIMENSION`], invalid `k` sample bounds, or unsupported local output.
+/// [`MAX_DIMENSION`], invalid `k` sample bounds, invalid noise, or unsupported
+/// local output.
 pub fn renyi_entropy(
     variables: &[ArrayView2<'_, f64>],
     config: &RenyiConfig,
@@ -2493,9 +2584,17 @@ pub fn renyi_entropy(
             measure: "Renyi entropy",
         });
     }
-    let plan = ColumnPlan::from_views(variables, validated.rows);
-    let space = build_space(&plan, BuildSpec::Renyi(config))?;
-    space.entropy(output, workers)
+    let rows = validated.rows;
+    let spec = BuildSpec::Renyi(config);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let owned = noise.apply_to_blocks(variables)?;
+            let views: Vec<ArrayView2<'_, f64>> = owned.iter().map(|block| block.view()).collect();
+            run_entropy(&views, rows, spec, output, workers)
+        }
+        None => run_entropy(variables, rows, spec, output, workers),
+    }
 }
 
 /// Rényi cross-entropy `H_alpha(P || Q)` over variable blocks (global only).
@@ -2503,13 +2602,15 @@ pub fn renyi_entropy(
 /// P blocks are query points and may have a different row count from the Q
 /// reference blocks; both must have the same total column count and non-empty
 /// rows, and `k <= len(Q)` is required. The result is global only (`local` is
-/// always `None`).
+/// always `None`). Native noise (when enabled) uses one RNG stage for the P
+/// query blocks in order and then the Q reference blocks in order before both
+/// spaces are built.
 ///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks, mismatched rows/columns, non-finite values, dimensions above
-/// [`MAX_DIMENSION`], or invalid `k` reference bounds.
+/// [`MAX_DIMENSION`], invalid `k` reference bounds, or invalid noise.
 pub fn renyi_cross_entropy(
     p_variables: &[ArrayView2<'_, f64>],
     q_variables: &[ArrayView2<'_, f64>],
@@ -2527,14 +2628,21 @@ pub fn renyi_cross_entropy(
         });
     }
     validate_cross_k(config.k, q_valid.rows)?;
-    run_cross_entropy(
-        p_variables,
-        q_variables,
-        p_valid.rows,
-        q_valid.rows,
-        BuildSpec::Renyi(config),
-        workers,
-    )
+    let spec = BuildSpec::Renyi(config);
+    let (p_rows, q_rows) = (p_valid.rows, q_valid.rows);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let p_owned = noise.apply_to_blocks(p_variables)?;
+            let q_owned = noise.apply_to_blocks(q_variables)?;
+            let p_views: Vec<ArrayView2<'_, f64>> =
+                p_owned.iter().map(|block| block.view()).collect();
+            let q_views: Vec<ArrayView2<'_, f64>> =
+                q_owned.iter().map(|block| block.view()).collect();
+            run_cross_entropy(&p_views, &q_views, p_rows, q_rows, spec, workers)
+        }
+        None => run_cross_entropy(p_variables, q_variables, p_rows, q_rows, spec, workers),
+    }
 }
 
 /// Tsallis entropy / joint entropy over one or more variable blocks.
@@ -2542,13 +2650,16 @@ pub fn renyi_cross_entropy(
 /// Global-only; local values are not implemented (matching the core/Python
 /// Tsallis estimator) and [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`]. For `q != 1`, `config.base` is
-/// ignored and the natural base-independent value is returned.
+/// ignored and the natural base-independent value is returned. Native noise
+/// (when enabled) is applied once at measure entry in variable-block order and
+/// row-major within each block before the density space is built.
 ///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks, mismatched rows, non-finite values, dimensions above
-/// [`MAX_DIMENSION`], invalid `k` sample bounds, or unsupported local output.
+/// [`MAX_DIMENSION`], invalid `k` sample bounds, invalid noise, or unsupported
+/// local output.
 pub fn tsallis_entropy(
     variables: &[ArrayView2<'_, f64>],
     config: &TsallisConfig,
@@ -2564,9 +2675,17 @@ pub fn tsallis_entropy(
             measure: "Tsallis entropy",
         });
     }
-    let plan = ColumnPlan::from_views(variables, validated.rows);
-    let space = build_space(&plan, BuildSpec::Tsallis(config))?;
-    space.entropy(output, workers)
+    let rows = validated.rows;
+    let spec = BuildSpec::Tsallis(config);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let owned = noise.apply_to_blocks(variables)?;
+            let views: Vec<ArrayView2<'_, f64>> = owned.iter().map(|block| block.view()).collect();
+            run_entropy(&views, rows, spec, output, workers)
+        }
+        None => run_entropy(variables, rows, spec, output, workers),
+    }
 }
 
 /// Tsallis cross-entropy `H_q(P || Q)` over variable blocks (global only).
@@ -2575,13 +2694,15 @@ pub fn tsallis_entropy(
 /// reference blocks; both must have the same total column count and non-empty
 /// rows, and `k <= len(Q)` is required. The result is global only (`local` is
 /// always `None`). For `q != 1`, `config.base` is ignored and the natural
-/// base-independent value is returned.
+/// base-independent value is returned. Native noise (when enabled) uses one
+/// RNG stage for the P query blocks in order and then the Q reference blocks in
+/// order before both spaces are built.
 ///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks, mismatched rows/columns, non-finite values, dimensions above
-/// [`MAX_DIMENSION`], or invalid `k` reference bounds.
+/// [`MAX_DIMENSION`], invalid `k` reference bounds, or invalid noise.
 pub fn tsallis_cross_entropy(
     p_variables: &[ArrayView2<'_, f64>],
     q_variables: &[ArrayView2<'_, f64>],
@@ -2599,14 +2720,21 @@ pub fn tsallis_cross_entropy(
         });
     }
     validate_cross_k(config.k, q_valid.rows)?;
-    run_cross_entropy(
-        p_variables,
-        q_variables,
-        p_valid.rows,
-        q_valid.rows,
-        BuildSpec::Tsallis(config),
-        workers,
-    )
+    let spec = BuildSpec::Tsallis(config);
+    let (p_rows, q_rows) = (p_valid.rows, q_valid.rows);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let p_owned = noise.apply_to_blocks(p_variables)?;
+            let q_owned = noise.apply_to_blocks(q_variables)?;
+            let p_views: Vec<ArrayView2<'_, f64>> =
+                p_owned.iter().map(|block| block.view()).collect();
+            let q_views: Vec<ArrayView2<'_, f64>> =
+                q_owned.iter().map(|block| block.view()).collect();
+            run_cross_entropy(&p_views, &q_views, p_rows, q_rows, spec, workers)
+        }
+        None => run_cross_entropy(p_variables, q_variables, p_rows, q_rows, spec, workers),
+    }
 }
 
 /// KSG mutual information over one or more variable blocks.
@@ -2709,11 +2837,211 @@ pub fn ksg_cmi(
     }
 }
 
+fn renyi_without_native_noise(config: &RenyiConfig) -> RenyiConfig {
+    let mut clean = config.clone();
+    clean.noise = NoiseConfig::none();
+    clean
+}
+
+fn tsallis_without_native_noise(config: &TsallisConfig) -> TsallisConfig {
+    let mut clean = config.clone();
+    clean.noise = NoiseConfig::none();
+    clean
+}
+
+fn renyi_mi_views(
+    variables: &[ArrayView2<'_, f64>],
+    rows: usize,
+    config: &RenyiConfig,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    let mut marginal_sum = 0.0;
+    for view in variables {
+        let marginal = run_entropy(
+            std::slice::from_ref(view),
+            rows,
+            BuildSpec::Renyi(config),
+            OutputRequest::GlobalOnly,
+            workers,
+        )?;
+        marginal_sum += marginal.global;
+    }
+    let joint = run_entropy(
+        variables,
+        rows,
+        BuildSpec::Renyi(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?;
+    Ok(MeasureResult {
+        global: marginal_sum - joint.global,
+        local: None,
+    })
+}
+
+fn renyi_cmi_views(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    rows: usize,
+    config: &RenyiConfig,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    let Some(first) = variables.first() else {
+        return Err(ExpfamError::TooFewVariables {
+            minimum: 2,
+            actual: 0,
+        });
+    };
+    let mut space_views = Vec::with_capacity(1 + condition.len());
+    space_views.push(*first);
+    space_views.extend_from_slice(condition);
+    let mut marginal_sum = run_entropy(
+        &space_views,
+        rows,
+        BuildSpec::Renyi(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?
+    .global;
+    for variable in &variables[1..] {
+        space_views.clear();
+        space_views.push(*variable);
+        space_views.extend_from_slice(condition);
+        let h = run_entropy(
+            &space_views,
+            rows,
+            BuildSpec::Renyi(config),
+            OutputRequest::GlobalOnly,
+            workers,
+        )?
+        .global;
+        marginal_sum += h;
+    }
+    let mut joint_views = Vec::with_capacity(variables.len() + condition.len());
+    joint_views.extend_from_slice(variables);
+    joint_views.extend_from_slice(condition);
+    let h_joint = run_entropy(
+        &joint_views,
+        rows,
+        BuildSpec::Renyi(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?
+    .global;
+    let h_cond = run_entropy(
+        condition,
+        rows,
+        BuildSpec::Renyi(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?
+    .global;
+    Ok(MeasureResult {
+        global: marginal_sum - h_joint - h_cond,
+        local: None,
+    })
+}
+
+fn tsallis_mi_views(
+    variables: &[ArrayView2<'_, f64>],
+    rows: usize,
+    config: &TsallisConfig,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    let mut marginal_sum = 0.0;
+    for view in variables {
+        let marginal = run_entropy(
+            std::slice::from_ref(view),
+            rows,
+            BuildSpec::Tsallis(config),
+            OutputRequest::GlobalOnly,
+            workers,
+        )?;
+        marginal_sum += marginal.global;
+    }
+    let joint = run_entropy(
+        variables,
+        rows,
+        BuildSpec::Tsallis(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?;
+    Ok(MeasureResult {
+        global: marginal_sum - joint.global,
+        local: None,
+    })
+}
+
+fn tsallis_cmi_views(
+    variables: &[ArrayView2<'_, f64>],
+    condition: &[ArrayView2<'_, f64>],
+    rows: usize,
+    config: &TsallisConfig,
+    workers: WorkerPolicy,
+) -> Result<MeasureResult, ExpfamError> {
+    let Some(first) = variables.first() else {
+        return Err(ExpfamError::TooFewVariables {
+            minimum: 2,
+            actual: 0,
+        });
+    };
+    let mut space_views = Vec::with_capacity(1 + condition.len());
+    space_views.push(*first);
+    space_views.extend_from_slice(condition);
+    let mut marginal_sum = run_entropy(
+        &space_views,
+        rows,
+        BuildSpec::Tsallis(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?
+    .global;
+    for variable in &variables[1..] {
+        space_views.clear();
+        space_views.push(*variable);
+        space_views.extend_from_slice(condition);
+        let h = run_entropy(
+            &space_views,
+            rows,
+            BuildSpec::Tsallis(config),
+            OutputRequest::GlobalOnly,
+            workers,
+        )?
+        .global;
+        marginal_sum += h;
+    }
+    let mut joint_views = Vec::with_capacity(variables.len() + condition.len());
+    joint_views.extend_from_slice(variables);
+    joint_views.extend_from_slice(condition);
+    let h_joint = run_entropy(
+        &joint_views,
+        rows,
+        BuildSpec::Tsallis(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?
+    .global;
+    let h_cond = run_entropy(
+        condition,
+        rows,
+        BuildSpec::Tsallis(config),
+        OutputRequest::GlobalOnly,
+        workers,
+    )?
+    .global;
+    Ok(MeasureResult {
+        global: marginal_sum - h_joint - h_cond,
+        local: None,
+    })
+}
+
 /// Rényi mutual information over two or more variable blocks (global only).
 ///
 /// Uses the core entropy-summation formula `sum_j H_alpha(X_j) -
 /// H_alpha(X_1, ..., X_m)` generalized to arbitrary `>= 2` variable blocks
 /// (each combined density space must be at most [`MAX_DIMENSION`] columns).
+/// Native noise (when enabled) is applied once at measure entry to the
+/// variable blocks in order before any marginal or joint entropy is computed.
 /// Local values are not implemented and [`OutputRequest::LocalAndGlobal`]
 /// returns [`ExpfamError::LocalValuesUnsupported`].
 ///
@@ -2721,7 +3049,8 @@ pub fn ksg_cmi(
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, fewer than
 /// two or empty blocks, mismatched rows, non-finite values, dimensions above
-/// [`MAX_DIMENSION`], invalid `k` sample bounds, or unsupported local output.
+/// [`MAX_DIMENSION`], invalid `k` sample bounds, invalid noise, or unsupported
+/// local output.
 pub fn renyi_mi(
     variables: &[ArrayView2<'_, f64>],
     config: &RenyiConfig,
@@ -2737,37 +3066,39 @@ pub fn renyi_mi(
             measure: "Renyi mutual information",
         });
     }
-    let mut marginal_sum = 0.0;
-    for view in variables {
-        let marginal = renyi_entropy(
-            std::slice::from_ref(view),
-            config,
-            OutputRequest::GlobalOnly,
-            workers,
-        )?;
-        marginal_sum += marginal.global;
+    let rows = validated.rows;
+    let clean = renyi_without_native_noise(config);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let owned = noise.apply_to_blocks(variables)?;
+            let views: Vec<ArrayView2<'_, f64>> = owned.iter().map(|block| block.view()).collect();
+            renyi_mi_views(&views, rows, &clean, workers)
+        }
+        None => renyi_mi_views(variables, rows, &clean, workers),
     }
-    let joint = renyi_entropy(variables, config, OutputRequest::GlobalOnly, workers)?;
-    Ok(MeasureResult {
-        global: marginal_sum - joint.global,
-        local: None,
-    })
 }
 
-/// Rényi conditional mutual information over two data variable blocks and one
-/// or more condition blocks (global only).
+/// Rényi conditional mutual information over two or more data variable blocks
+/// and one or more condition blocks (global only).
 ///
-/// The conditioning blocks are concatenated in order into `Z`, and the result
-/// is `H_alpha(X, Z) + H_alpha(Y, Z) - H_alpha(X, Y, Z) - H_alpha(Z)`. Local
-/// values are not implemented and [`OutputRequest::LocalAndGlobal`] returns
+/// The conditioning blocks are concatenated in order into `Z`. For data
+/// variables `X_1, ..., X_m` (`m >= 2`) the result is
+/// `sum_i H_alpha(X_i, Z) - H_alpha(X_1, ..., X_m, Z) - H_alpha(Z)`, matching
+/// the Python generalized CMI formula and reducing to `H_alpha(X, Z) +
+/// H_alpha(Y, Z) - H_alpha(X, Y, Z) - H_alpha(Z)` for two data variables.
+/// Native noise (when enabled) is applied once at measure entry to all data
+/// variable blocks in order and then all condition blocks in order before any
+/// entropy space is built. Local values are not implemented and
+/// [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`].
 ///
 /// # Errors
 ///
-/// Returns structured [`ExpfamError`] for invalid config/workers, a variable
-/// block count other than two, missing/empty condition blocks, mismatched rows,
+/// Returns structured [`ExpfamError`] for invalid config/workers, fewer than
+/// two data variable blocks, missing/empty condition blocks, mismatched rows,
 /// non-finite values, combined joint dimension above [`MAX_DIMENSION`], invalid
-/// `k` sample bounds, or unsupported local output.
+/// `k` sample bounds, invalid noise, or unsupported local output.
 pub fn renyi_cmi(
     variables: &[ArrayView2<'_, f64>],
     condition: &[ArrayView2<'_, f64>],
@@ -2777,34 +3108,28 @@ pub fn renyi_cmi(
 ) -> Result<MeasureResult, ExpfamError> {
     config.validate()?;
     workers.validate()?;
-    let validated = validate_cmi_layout(variables, condition)?;
+    let validated = validate_generalized_cmi_layout(variables, condition)?;
     validate_self_k(config.k, validated.rows)?;
     if output == OutputRequest::LocalAndGlobal {
         return Err(ExpfamError::LocalValuesUnsupported {
             measure: "Renyi conditional mutual information",
         });
     }
-    let x_view = variables[0];
-    let y_view = variables[1];
-    let mut xz_views = Vec::with_capacity(1 + condition.len());
-    xz_views.push(x_view);
-    xz_views.extend_from_slice(condition);
-    let mut yz_views = Vec::with_capacity(1 + condition.len());
-    yz_views.push(y_view);
-    yz_views.extend_from_slice(condition);
-    let mut xyz_views = Vec::with_capacity(2 + condition.len());
-    xyz_views.push(x_view);
-    xyz_views.push(y_view);
-    xyz_views.extend_from_slice(condition);
-
-    let h_xz = renyi_entropy(&xz_views, config, OutputRequest::GlobalOnly, workers)?.global;
-    let h_yz = renyi_entropy(&yz_views, config, OutputRequest::GlobalOnly, workers)?.global;
-    let h_xyz = renyi_entropy(&xyz_views, config, OutputRequest::GlobalOnly, workers)?.global;
-    let h_z = renyi_entropy(condition, config, OutputRequest::GlobalOnly, workers)?.global;
-    Ok(MeasureResult {
-        global: h_xz + h_yz - h_xyz - h_z,
-        local: None,
-    })
+    let rows = validated.rows;
+    let clean = renyi_without_native_noise(config);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let var_owned = noise.apply_to_blocks(variables)?;
+            let cond_owned = noise.apply_to_blocks(condition)?;
+            let var_views: Vec<ArrayView2<'_, f64>> =
+                var_owned.iter().map(|block| block.view()).collect();
+            let cond_views: Vec<ArrayView2<'_, f64>> =
+                cond_owned.iter().map(|block| block.view()).collect();
+            renyi_cmi_views(&var_views, &cond_views, rows, &clean, workers)
+        }
+        None => renyi_cmi_views(variables, condition, rows, &clean, workers),
+    }
 }
 
 /// Tsallis mutual information over two or more variable blocks (global only).
@@ -2813,7 +3138,9 @@ pub fn renyi_cmi(
 /// X_m)` generalized to arbitrary `>= 2` variable blocks (each combined density
 /// space must be at most [`MAX_DIMENSION`] columns). For `q != 1`, `base` is
 /// ignored and the natural base-independent value is returned, matching
-/// [`TsallisConfig`]. Local values are not implemented and
+/// [`TsallisConfig`]. Native noise (when enabled) is applied once at measure
+/// entry to the variable blocks in order before any marginal or joint entropy
+/// is computed. Local values are not implemented and
 /// [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`].
 ///
@@ -2821,7 +3148,8 @@ pub fn renyi_cmi(
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, fewer than
 /// two or empty blocks, mismatched rows, non-finite values, dimensions above
-/// [`MAX_DIMENSION`], invalid `k` sample bounds, or unsupported local output.
+/// [`MAX_DIMENSION`], invalid `k` sample bounds, invalid noise, or unsupported
+/// local output.
 pub fn tsallis_mi(
     variables: &[ArrayView2<'_, f64>],
     config: &TsallisConfig,
@@ -2837,39 +3165,40 @@ pub fn tsallis_mi(
             measure: "Tsallis mutual information",
         });
     }
-    let mut marginal_sum = 0.0;
-    for view in variables {
-        let marginal = tsallis_entropy(
-            std::slice::from_ref(view),
-            config,
-            OutputRequest::GlobalOnly,
-            workers,
-        )?;
-        marginal_sum += marginal.global;
+    let rows = validated.rows;
+    let clean = tsallis_without_native_noise(config);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let owned = noise.apply_to_blocks(variables)?;
+            let views: Vec<ArrayView2<'_, f64>> = owned.iter().map(|block| block.view()).collect();
+            tsallis_mi_views(&views, rows, &clean, workers)
+        }
+        None => tsallis_mi_views(variables, rows, &clean, workers),
     }
-    let joint = tsallis_entropy(variables, config, OutputRequest::GlobalOnly, workers)?;
-    Ok(MeasureResult {
-        global: marginal_sum - joint.global,
-        local: None,
-    })
 }
 
-/// Tsallis conditional mutual information over two data variable blocks and
-/// one or more condition blocks (global only).
+/// Tsallis conditional mutual information over two or more data variable blocks
+/// and one or more condition blocks (global only).
 ///
-/// The conditioning blocks are concatenated in order into `Z`, and the result
-/// is `H_q(X, Z) + H_q(Y, Z) - H_q(X, Y, Z) - H_q(Z)`. For `q != 1`, `base` is
+/// The conditioning blocks are concatenated in order into `Z`. For data
+/// variables `X_1, ..., X_m` (`m >= 2`) the result is
+/// `sum_i H_q(X_i, Z) - H_q(X_1, ..., X_m, Z) - H_q(Z)`, matching the Python
+/// generalized CMI formula and reducing to `H_q(X, Z) + H_q(Y, Z) -
+/// H_q(X, Y, Z) - H_q(Z)` for two data variables. For `q != 1`, `base` is
 /// ignored and the natural base-independent value is returned, matching
-/// [`TsallisConfig`]. Local values are not implemented and
-/// [`OutputRequest::LocalAndGlobal`] returns
+/// [`TsallisConfig`]. Native noise (when enabled) is applied once at measure
+/// entry to all data variable blocks in order and then all condition blocks in
+/// order before any entropy space is built. Local values are not implemented
+/// and [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`].
 ///
 /// # Errors
 ///
-/// Returns structured [`ExpfamError`] for invalid config/workers, a variable
-/// block count other than two, missing/empty condition blocks, mismatched rows,
+/// Returns structured [`ExpfamError`] for invalid config/workers, fewer than
+/// two data variable blocks, missing/empty condition blocks, mismatched rows,
 /// non-finite values, combined joint dimension above [`MAX_DIMENSION`], invalid
-/// `k` sample bounds, or unsupported local output.
+/// `k` sample bounds, invalid noise, or unsupported local output.
 pub fn tsallis_cmi(
     variables: &[ArrayView2<'_, f64>],
     condition: &[ArrayView2<'_, f64>],
@@ -2879,34 +3208,28 @@ pub fn tsallis_cmi(
 ) -> Result<MeasureResult, ExpfamError> {
     config.validate()?;
     workers.validate()?;
-    let validated = validate_cmi_layout(variables, condition)?;
+    let validated = validate_generalized_cmi_layout(variables, condition)?;
     validate_self_k(config.k, validated.rows)?;
     if output == OutputRequest::LocalAndGlobal {
         return Err(ExpfamError::LocalValuesUnsupported {
             measure: "Tsallis conditional mutual information",
         });
     }
-    let x_view = variables[0];
-    let y_view = variables[1];
-    let mut xz_views = Vec::with_capacity(1 + condition.len());
-    xz_views.push(x_view);
-    xz_views.extend_from_slice(condition);
-    let mut yz_views = Vec::with_capacity(1 + condition.len());
-    yz_views.push(y_view);
-    yz_views.extend_from_slice(condition);
-    let mut xyz_views = Vec::with_capacity(2 + condition.len());
-    xyz_views.push(x_view);
-    xyz_views.push(y_view);
-    xyz_views.extend_from_slice(condition);
-
-    let h_xz = tsallis_entropy(&xz_views, config, OutputRequest::GlobalOnly, workers)?.global;
-    let h_yz = tsallis_entropy(&yz_views, config, OutputRequest::GlobalOnly, workers)?.global;
-    let h_xyz = tsallis_entropy(&xyz_views, config, OutputRequest::GlobalOnly, workers)?.global;
-    let h_z = tsallis_entropy(condition, config, OutputRequest::GlobalOnly, workers)?.global;
-    Ok(MeasureResult {
-        global: h_xz + h_yz - h_xyz - h_z,
-        local: None,
-    })
+    let rows = validated.rows;
+    let clean = tsallis_without_native_noise(config);
+    let mut noise = NoiseRng::new(&config.noise)?;
+    match noise.as_mut() {
+        Some(noise) => {
+            let var_owned = noise.apply_to_blocks(variables)?;
+            let cond_owned = noise.apply_to_blocks(condition)?;
+            let var_views: Vec<ArrayView2<'_, f64>> =
+                var_owned.iter().map(|block| block.view()).collect();
+            let cond_views: Vec<ArrayView2<'_, f64>> =
+                cond_owned.iter().map(|block| block.view()).collect();
+            tsallis_cmi_views(&var_views, &cond_views, rows, &clean, workers)
+        }
+        None => tsallis_cmi_views(variables, condition, rows, &clean, workers),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3085,13 +3408,17 @@ pub fn ksg_cte(
 /// implemented. [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`].
 ///
+/// Native noise (when enabled) is applied once at measure entry before
+/// embedding, in source-block order and then destination-block order. The
+/// embedded CMI runs with a clean zero-noise config.
+///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks, mismatched rows, non-finite values, invalid histories/step,
 /// dimensions above [`MAX_DIMENSION`] in the embedded joint space, a maximum
-/// delay not smaller than the row count, invalid `k` sample bounds, or
-/// unsupported local output.
+/// delay not smaller than the row count, invalid `k` sample bounds, invalid
+/// noise, or unsupported local output.
 pub fn renyi_te(
     source: &[ArrayView2<'_, f64>],
     dest: &[ArrayView2<'_, f64>],
@@ -3110,14 +3437,15 @@ pub fn renyi_te(
     let layout = validate_te_layout(source, dest, None, embedding)?;
     validate_self_k(config.k, layout.embedded_rows)?;
     rejected_local_values("Renyi transfer entropy", output)?;
-    let mut noise = None;
+    let mut noise = NoiseRng::new(&config.noise)?;
     let embedded = embed_with_optional_noise(source, dest, None, embedding, &layout, &mut noise)?;
     let variables = [embedded.src_history.view(), embedded.dest_future.view()];
     let condition = [embedded.dest_history.view()];
+    let clean = renyi_without_native_noise(config);
     renyi_cmi(
         &variables,
         &condition,
-        config,
+        &clean,
         OutputRequest::GlobalOnly,
         workers,
     )
@@ -3134,13 +3462,18 @@ pub fn renyi_te(
 /// implemented. [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`].
 ///
+/// Native noise (when enabled) is applied once at measure entry before
+/// embedding, in source-block, destination-block, then condition-block order.
+/// The embedded CMI runs with a clean zero-noise config.
+///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks (including missing condition blocks), mismatched rows,
 /// non-finite values, invalid histories/step, dimensions above
 /// [`MAX_DIMENSION`] in the embedded joint space, a maximum delay not smaller
-/// than the row count, invalid `k` sample bounds, or unsupported local output.
+/// than the row count, invalid `k` sample bounds, invalid noise, or
+/// unsupported local output.
 pub fn renyi_cte(
     source: &[ArrayView2<'_, f64>],
     dest: &[ArrayView2<'_, f64>],
@@ -3160,7 +3493,7 @@ pub fn renyi_cte(
     let layout = validate_te_layout(source, dest, Some(condition), embedding)?;
     validate_self_k(config.k, layout.embedded_rows)?;
     rejected_local_values("Renyi conditional transfer entropy", output)?;
-    let mut noise = None;
+    let mut noise = NoiseRng::new(&config.noise)?;
     let embedded = embed_with_optional_noise(
         source,
         dest,
@@ -3179,10 +3512,11 @@ pub fn renyi_cte(
             })?;
     let variables = [embedded.src_history.view(), embedded.dest_future.view()];
     let condition_blocks = [embedded.dest_history.view(), cond_embedded.view()];
+    let clean = renyi_without_native_noise(config);
     renyi_cmi(
         &variables,
         &condition_blocks,
-        config,
+        &clean,
         OutputRequest::GlobalOnly,
         workers,
     )
@@ -3201,13 +3535,17 @@ pub fn renyi_cte(
 /// [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`].
 ///
+/// Native noise (when enabled) is applied once at measure entry before
+/// embedding, in source-block order and then destination-block order. The
+/// embedded CMI runs with a clean zero-noise config.
+///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks, mismatched rows, non-finite values, invalid histories/step,
 /// dimensions above [`MAX_DIMENSION`] in the embedded joint space, a maximum
-/// delay not smaller than the row count, invalid `k` sample bounds, or
-/// unsupported local output.
+/// delay not smaller than the row count, invalid `k` sample bounds, invalid
+/// noise, or unsupported local output.
 pub fn tsallis_te(
     source: &[ArrayView2<'_, f64>],
     dest: &[ArrayView2<'_, f64>],
@@ -3226,14 +3564,15 @@ pub fn tsallis_te(
     let layout = validate_te_layout(source, dest, None, embedding)?;
     validate_self_k(config.k, layout.embedded_rows)?;
     rejected_local_values("Tsallis transfer entropy", output)?;
-    let mut noise = None;
+    let mut noise = NoiseRng::new(&config.noise)?;
     let embedded = embed_with_optional_noise(source, dest, None, embedding, &layout, &mut noise)?;
     let variables = [embedded.src_history.view(), embedded.dest_future.view()];
     let condition = [embedded.dest_history.view()];
+    let clean = tsallis_without_native_noise(config);
     tsallis_cmi(
         &variables,
         &condition,
-        config,
+        &clean,
         OutputRequest::GlobalOnly,
         workers,
     )
@@ -3251,13 +3590,18 @@ pub fn tsallis_te(
 /// are not implemented. [`OutputRequest::LocalAndGlobal`] returns
 /// [`ExpfamError::LocalValuesUnsupported`].
 ///
+/// Native noise (when enabled) is applied once at measure entry before
+/// embedding, in source-block, destination-block, then condition-block order.
+/// The embedded CMI runs with a clean zero-noise config.
+///
 /// # Errors
 ///
 /// Returns structured [`ExpfamError`] for invalid config/workers, missing or
 /// empty blocks (including missing condition blocks), mismatched rows,
 /// non-finite values, invalid histories/step, dimensions above
 /// [`MAX_DIMENSION`] in the embedded joint space, a maximum delay not smaller
-/// than the row count, invalid `k` sample bounds, or unsupported local output.
+/// than the row count, invalid `k` sample bounds, invalid noise, or
+/// unsupported local output.
 pub fn tsallis_cte(
     source: &[ArrayView2<'_, f64>],
     dest: &[ArrayView2<'_, f64>],
@@ -3277,7 +3621,7 @@ pub fn tsallis_cte(
     let layout = validate_te_layout(source, dest, Some(condition), embedding)?;
     validate_self_k(config.k, layout.embedded_rows)?;
     rejected_local_values("Tsallis conditional transfer entropy", output)?;
-    let mut noise = None;
+    let mut noise = NoiseRng::new(&config.noise)?;
     let embedded = embed_with_optional_noise(
         source,
         dest,
@@ -3296,10 +3640,11 @@ pub fn tsallis_cte(
             })?;
     let variables = [embedded.src_history.view(), embedded.dest_future.view()];
     let condition_blocks = [embedded.dest_history.view(), cond_embedded.view()];
+    let clean = tsallis_without_native_noise(config);
     tsallis_cmi(
         &variables,
         &condition_blocks,
-        config,
+        &clean,
         OutputRequest::GlobalOnly,
         workers,
     )

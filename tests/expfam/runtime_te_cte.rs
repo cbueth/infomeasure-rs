@@ -6,6 +6,10 @@
 
 //! Tests for the runtime-dimensional expfam TE/CTE API.
 
+use super::runtime_support::{
+    NoiseVariants, assert_noise_overflow, assert_policy_and_alt_bits_equal,
+    assert_seeded_noise_contract, pre_noise_blocks_with_rng as pre_noise_blocks, views,
+};
 use infomeasure::estimators::KsgType;
 use infomeasure::estimators::approaches::MinkowskiP;
 use infomeasure::estimators::approaches::expfam::ksg::{
@@ -18,16 +22,16 @@ use infomeasure::estimators::approaches::expfam::tsallis::{
     TsallisConditionalTransferEntropy, TsallisTransferEntropy,
 };
 use infomeasure::estimators::approaches::expfam::{
-    ExpfamError, KsgConfig, KsgCteConfig, KsgTeConfig, MAX_DIMENSION, OutputRequest, RenyiConfig,
-    RenyiCteConfig, RenyiTeConfig, TsallisConfig, TsallisCteConfig, TsallisTeConfig, WorkerPolicy,
-    ksg_cmi, ksg_cte, ksg_mi, ksg_te, renyi_cmi, renyi_cte, renyi_mi, renyi_te, tsallis_cmi,
-    tsallis_cte, tsallis_mi, tsallis_te,
+    ExpfamError, KsgConfig, KsgCteConfig, KsgTeConfig, MAX_DIMENSION, NoiseConfig, OutputRequest,
+    RenyiConfig, RenyiCteConfig, RenyiTeConfig, TsallisConfig, TsallisCteConfig, TsallisTeConfig,
+    WorkerPolicy, ksg_cmi, ksg_cte, ksg_mi, ksg_te, renyi_cmi, renyi_cte, renyi_mi, renyi_te,
+    tsallis_cmi, tsallis_cte, tsallis_mi, tsallis_te,
 };
 use infomeasure::estimators::traits::{GlobalValue, LocalValues};
 use ndarray::{Array1, Array2, array};
 use rand::SeedableRng;
 use rand::rngs::SmallRng;
-use rand_distr::{Distribution, Normal};
+use rand_distr::Normal;
 
 const METRICS: [f64; 5] = [1.0, 1.5, 2.0, 3.0, f64::INFINITY];
 
@@ -171,6 +175,27 @@ fn te_cte_config_aliases_and_embedding_validation() {
         TsallisCteConfig::new(2, 0.5).unwrap(),
         TsallisConfig::new(2, 0.5).unwrap()
     );
+    assert_eq!(RenyiConfig::new(2, 0.5).unwrap().noise, NoiseConfig::none());
+    assert_eq!(
+        TsallisConfig::new(2, 0.5).unwrap().noise,
+        NoiseConfig::none()
+    );
+    assert_eq!(
+        RenyiTeConfig::new(2, 0.5)
+            .unwrap()
+            .with_noise(0.01, Some(7))
+            .unwrap()
+            .noise,
+        NoiseConfig::seeded(0.01, 7).unwrap()
+    );
+    assert_eq!(
+        TsallisCteConfig::new(2, 0.5)
+            .unwrap()
+            .with_noise_config(NoiseConfig::seeded(0.02, 9).unwrap())
+            .unwrap()
+            .noise,
+        NoiseConfig::seeded(0.02, 9).unwrap()
+    );
     let renyi = RenyiTeConfig::new(2, 0.5)
         .unwrap()
         .with_embedding(2, 3, 4, 5)
@@ -233,6 +258,18 @@ fn te_cte_config_aliases_and_embedding_validation() {
         KsgConfig::new(2).unwrap().with_noise(-1.0, Some(1)),
         Err(ExpfamError::InvalidNoise { .. })
     ));
+    for level in [-0.5, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            RenyiConfig::new(2, 0.5).unwrap().with_noise(level, Some(1)),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
+        assert!(matches!(
+            TsallisConfig::new(2, 0.5)
+                .unwrap()
+                .with_noise(level, Some(1)),
+            Err(ExpfamError::InvalidNoise { .. })
+        ));
+    }
     assert!(matches!(
         KsgConfig::new(2).unwrap().with_minkowski_p(0.5),
         Err(ExpfamError::InvalidMetric { .. })
@@ -1632,21 +1669,6 @@ fn renyi_tsallis_branch_and_base_rules() {
 // Noise policy and ordering
 // ---------------------------------------------------------------------------
 
-fn pre_noise_blocks(
-    blocks: &[&Array2<f64>],
-    rng: &mut SmallRng,
-    normal: &Normal<f64>,
-) -> Vec<Array2<f64>> {
-    blocks
-        .iter()
-        .map(|block| {
-            Array2::from_shape_fn(block.raw_dim(), |(row, col)| {
-                block[[row, col]] + normal.sample(rng)
-            })
-        })
-        .collect()
-}
-
 #[test]
 fn ksg_te_cte_noise_is_once_before_embedding_and_deterministic() {
     let x = lcg_matrix(40, 1, 157);
@@ -2183,4 +2205,431 @@ fn ksg_te_cte_general_metric_parallel_matches_serial_bits() {
     assert_eq!(serial.0.local, threads.0.local);
     assert_eq!(serial.1.global.to_bits(), threads.1.global.to_bits());
     assert_eq!(serial.1.local, threads.1.local);
+}
+
+#[test]
+fn renyi_tsallis_te_cte_noise_zero_seeded_and_pre_noise_before_embedding() {
+    let rows = 40usize;
+    let src_a = lcg_matrix(rows, 2, 701);
+    let src_b = lcg_matrix(rows, 1, 709);
+    let dst = lcg_matrix(rows, 1, 719);
+    let cond_a = lcg_matrix(rows, 2, 727);
+    let cond_b = lcg_matrix(rows, 1, 733);
+    let level = 0.03;
+    let seed = 3031;
+    let global = OutputRequest::GlobalOnly;
+    let src_views = [src_a.view(), src_b.view()];
+    let dst_views = [dst.view()];
+    let cond_views = [cond_a.view(), cond_b.view()];
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let normal = Normal::new(0.0, level).unwrap();
+    let noisy_src = pre_noise_blocks(&[&src_a, &src_b], &mut rng, &normal);
+    let noisy_dst = pre_noise_blocks(&[&dst], &mut rng, &normal);
+    let noisy_cond = pre_noise_blocks(&[&cond_a, &cond_b], &mut rng, &normal);
+    let noisy_src_views = views(&noisy_src);
+    let noisy_dst_views = views(&noisy_dst);
+    let noisy_cond_views = views(&noisy_cond);
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let normal = Normal::new(0.0, level).unwrap();
+    let swapped_src_blocks = pre_noise_blocks(&[&src_b, &src_a], &mut rng, &normal);
+    let swapped_dst_blocks = pre_noise_blocks(&[&dst], &mut rng, &normal);
+    let swapped_src_views = views(&swapped_src_blocks);
+    let swapped_dst_views = views(&swapped_dst_blocks);
+
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let normal = Normal::new(0.0, level).unwrap();
+    let swapped_cond_src_blocks = pre_noise_blocks(&[&src_a, &src_b], &mut rng, &normal);
+    let swapped_cond_dst_blocks = pre_noise_blocks(&[&dst], &mut rng, &normal);
+    let swapped_cond_blocks = pre_noise_blocks(&[&cond_b, &cond_a], &mut rng, &normal);
+    let swapped_cond_src_views = views(&swapped_cond_src_blocks);
+    let swapped_cond_dst_views = views(&swapped_cond_dst_blocks);
+    let swapped_cond_views = views(&swapped_cond_blocks);
+
+    let renyi_default = RenyiConfig::new(2, 0.75)
+        .unwrap()
+        .with_embedding(2, 2, 2, 2)
+        .unwrap();
+    let renyi_zero = renyi_default.clone().with_noise(0.0, Some(seed)).unwrap();
+    let renyi_neg_zero = renyi_default.clone().with_noise(-0.0, Some(seed)).unwrap();
+    let renyi_seeded = renyi_default.clone().with_noise(level, Some(seed)).unwrap();
+    let renyi_other = renyi_default
+        .clone()
+        .with_noise(level, Some(seed + 1))
+        .unwrap();
+    let renyi_unseeded = renyi_default.clone().with_noise(level, None).unwrap();
+    let renyi_variants = NoiseVariants {
+        default: &renyi_default,
+        zero: [&renyi_zero, &renyi_neg_zero],
+        seeded: &renyi_seeded,
+        other_seed: &renyi_other,
+        unseeded: &renyi_unseeded,
+    };
+
+    let renyi_pre_te = assert_seeded_noise_contract(
+        "Renyi TE",
+        &renyi_variants,
+        |cfg| {
+            renyi_te(&src_views, &dst_views, cfg, global, cpu())
+                .unwrap()
+                .global
+        },
+        || {
+            renyi_te(
+                &noisy_src_views,
+                &noisy_dst_views,
+                &renyi_default,
+                global,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let renyi_pre_cte = assert_seeded_noise_contract(
+        "Renyi CTE",
+        &renyi_variants,
+        |cfg| {
+            renyi_cte(&src_views, &dst_views, &cond_views, cfg, global, cpu())
+                .unwrap()
+                .global
+        },
+        || {
+            renyi_cte(
+                &noisy_src_views,
+                &noisy_dst_views,
+                &noisy_cond_views,
+                &renyi_default,
+                global,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let renyi_pre_te_swapped = renyi_te(
+        &swapped_src_views,
+        &swapped_dst_views,
+        &renyi_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let renyi_seeded_te_swapped = renyi_te(
+        &[src_b.view(), src_a.view()],
+        &dst_views,
+        &renyi_seeded,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        renyi_seeded_te_swapped.to_bits(),
+        renyi_pre_te_swapped.to_bits()
+    );
+    assert_ne!(renyi_pre_te_swapped.to_bits(), renyi_pre_te.to_bits());
+    let renyi_pre_cte_swapped = renyi_cte(
+        &swapped_cond_src_views,
+        &swapped_cond_dst_views,
+        &swapped_cond_views,
+        &renyi_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let renyi_seeded_cte_swapped = renyi_cte(
+        &src_views,
+        &dst_views,
+        &[cond_b.view(), cond_a.view()],
+        &renyi_seeded,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        renyi_seeded_cte_swapped.to_bits(),
+        renyi_pre_cte_swapped.to_bits()
+    );
+    assert_ne!(renyi_pre_cte_swapped.to_bits(), renyi_pre_cte.to_bits());
+
+    let tsallis_default = TsallisConfig::new(2, 1.5)
+        .unwrap()
+        .with_embedding(2, 2, 2, 2)
+        .unwrap();
+    let tsallis_zero = tsallis_default.clone().with_noise(0.0, Some(seed)).unwrap();
+    let tsallis_neg_zero = tsallis_default
+        .clone()
+        .with_noise(-0.0, Some(seed))
+        .unwrap();
+    let tsallis_seeded = tsallis_default
+        .clone()
+        .with_noise(level, Some(seed))
+        .unwrap();
+    let tsallis_other = tsallis_default
+        .clone()
+        .with_noise(level, Some(seed + 1))
+        .unwrap();
+    let tsallis_unseeded = tsallis_default.clone().with_noise(level, None).unwrap();
+    let tsallis_variants = NoiseVariants {
+        default: &tsallis_default,
+        zero: [&tsallis_zero, &tsallis_neg_zero],
+        seeded: &tsallis_seeded,
+        other_seed: &tsallis_other,
+        unseeded: &tsallis_unseeded,
+    };
+
+    let tsallis_pre_te = assert_seeded_noise_contract(
+        "Tsallis TE",
+        &tsallis_variants,
+        |cfg| {
+            tsallis_te(&src_views, &dst_views, cfg, global, cpu())
+                .unwrap()
+                .global
+        },
+        || {
+            tsallis_te(
+                &noisy_src_views,
+                &noisy_dst_views,
+                &tsallis_default,
+                global,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let tsallis_pre_cte = assert_seeded_noise_contract(
+        "Tsallis CTE",
+        &tsallis_variants,
+        |cfg| {
+            tsallis_cte(&src_views, &dst_views, &cond_views, cfg, global, cpu())
+                .unwrap()
+                .global
+        },
+        || {
+            tsallis_cte(
+                &noisy_src_views,
+                &noisy_dst_views,
+                &noisy_cond_views,
+                &tsallis_default,
+                global,
+                cpu(),
+            )
+            .unwrap()
+            .global
+        },
+    );
+    let tsallis_pre_te_swapped = tsallis_te(
+        &swapped_src_views,
+        &swapped_dst_views,
+        &tsallis_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let tsallis_seeded_te_swapped = tsallis_te(
+        &[src_b.view(), src_a.view()],
+        &dst_views,
+        &tsallis_seeded,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        tsallis_seeded_te_swapped.to_bits(),
+        tsallis_pre_te_swapped.to_bits()
+    );
+    assert_ne!(tsallis_pre_te_swapped.to_bits(), tsallis_pre_te.to_bits());
+    let tsallis_pre_cte_swapped = tsallis_cte(
+        &swapped_cond_src_views,
+        &swapped_cond_dst_views,
+        &swapped_cond_views,
+        &tsallis_default,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    let tsallis_seeded_cte_swapped = tsallis_cte(
+        &src_views,
+        &dst_views,
+        &[cond_b.view(), cond_a.view()],
+        &tsallis_seeded,
+        global,
+        cpu(),
+    )
+    .unwrap()
+    .global;
+    assert_eq!(
+        tsallis_seeded_cte_swapped.to_bits(),
+        tsallis_pre_cte_swapped.to_bits()
+    );
+    assert_ne!(tsallis_pre_cte_swapped.to_bits(), tsallis_pre_cte.to_bits());
+}
+
+#[test]
+fn renyi_tsallis_te_cte_noise_overflow_metrics_workers_and_force_cpu() {
+    let global = OutputRequest::GlobalOnly;
+    let huge = Array2::from_elem((6, 1), f64::MAX);
+    assert_noise_overflow(
+        "Renyi TE",
+        |seed| {
+            RenyiConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            renyi_te(&[huge.view()], &[huge.view()], cfg, global, cpu()).map(|result| result.global)
+        },
+    );
+    assert_noise_overflow(
+        "Renyi CTE",
+        |seed| {
+            RenyiConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            renyi_cte(
+                &[huge.view()],
+                &[huge.view()],
+                &[huge.view()],
+                cfg,
+                global,
+                cpu(),
+            )
+            .map(|result| result.global)
+        },
+    );
+    assert_noise_overflow(
+        "Tsallis TE",
+        |seed| {
+            TsallisConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            tsallis_te(&[huge.view()], &[huge.view()], cfg, global, cpu())
+                .map(|result| result.global)
+        },
+    );
+    assert_noise_overflow(
+        "Tsallis CTE",
+        |seed| {
+            TsallisConfig::new(1, 0.5)
+                .unwrap()
+                .with_noise(f64::MAX, Some(seed))
+                .unwrap()
+        },
+        |cfg| {
+            tsallis_cte(
+                &[huge.view()],
+                &[huge.view()],
+                &[huge.view()],
+                cfg,
+                global,
+                cpu(),
+            )
+            .map(|result| result.global)
+        },
+    );
+
+    let rows = 28usize;
+    let src = lcg_matrix(rows, 2, 739);
+    let dst = lcg_matrix(rows, 1, 743);
+    let cond1 = lcg_matrix(rows, 1, 751);
+    let cond2 = lcg_matrix(rows, 1, 757);
+    let src_views = [src.view()];
+    let dst_views = [dst.view()];
+    let cond_views = [cond1.view(), cond2.view()];
+    let level = 0.02;
+    let seed = 99;
+    for p in METRICS {
+        let renyi_primary = RenyiConfig::new(3, 0.75)
+            .unwrap()
+            .with_minkowski_p(p)
+            .unwrap()
+            .with_embedding(2, 1, 2, 2)
+            .unwrap()
+            .with_noise(level, Some(seed))
+            .unwrap()
+            .with_force_cpu(true);
+        let renyi_alt = renyi_primary.clone().with_force_cpu(false);
+        assert_policy_and_alt_bits_equal(&renyi_primary, &renyi_alt, |cfg, policy| {
+            renyi_te(&src_views, &dst_views, cfg, global, policy)
+                .unwrap()
+                .global
+        });
+        assert_policy_and_alt_bits_equal(&renyi_primary, &renyi_alt, |cfg, policy| {
+            renyi_cte(&src_views, &dst_views, &cond_views, cfg, global, policy)
+                .unwrap()
+                .global
+        });
+
+        let tsallis_primary = TsallisConfig::new(3, 0.75)
+            .unwrap()
+            .with_minkowski_p(p)
+            .unwrap()
+            .with_embedding(2, 1, 2, 2)
+            .unwrap()
+            .with_noise(level, Some(seed))
+            .unwrap()
+            .with_force_cpu(true);
+        let tsallis_alt = tsallis_primary.clone().with_force_cpu(false);
+        assert_policy_and_alt_bits_equal(&tsallis_primary, &tsallis_alt, |cfg, policy| {
+            tsallis_te(&src_views, &dst_views, cfg, global, policy)
+                .unwrap()
+                .global
+        });
+        assert_policy_and_alt_bits_equal(&tsallis_primary, &tsallis_alt, |cfg, policy| {
+            tsallis_cte(&src_views, &dst_views, &cond_views, cfg, global, policy)
+                .unwrap()
+                .global
+        });
+    }
+
+    let mut bad_renyi = RenyiConfig::new(2, 0.5).unwrap();
+    bad_renyi.noise.level = -0.1;
+    assert!(matches!(
+        renyi_te(&src_views, &dst_views, &bad_renyi, global, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    assert!(matches!(
+        renyi_cte(
+            &src_views,
+            &dst_views,
+            &[cond1.view()],
+            &bad_renyi,
+            global,
+            cpu()
+        ),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    let mut bad_tsallis = TsallisConfig::new(2, 0.5).unwrap();
+    bad_tsallis.noise.level = f64::INFINITY;
+    assert!(matches!(
+        tsallis_te(&src_views, &dst_views, &bad_tsallis, global, cpu()),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
+    assert!(matches!(
+        tsallis_cte(
+            &src_views,
+            &dst_views,
+            &[cond1.view()],
+            &bad_tsallis,
+            global,
+            cpu()
+        ),
+        Err(ExpfamError::InvalidNoise { .. })
+    ));
 }
