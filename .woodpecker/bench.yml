@@ -17,7 +17,7 @@ labels:
   type: gpu
 
 # Shares `gpu-exclusive` with `bench-packages`, so the two never run at once.
-# The benchmark numbers are threshold-gated, so they must be collected on an
+# Both PR threshold checks and main/develop baselines run on an
 # uncontended box. No-op while the GPU agent runs one workflow at a time; the
 # safeguard if WOODPECKER_MAX_WORKFLOWS is ever raised.
 concurrency:
@@ -119,31 +119,39 @@ steps:
       - bencher --version
       - |
         if [ "$CI_PIPELINE_EVENT" = "pull_request" ]; then
+          # PR-only percentage gate. Compare the PR report against the newest
+          # target-branch result and alert on a latency regression above 20%.
+          # The percentage test requires `--threshold-max-sample-size 1`, and
+          # 0.20 replaces Bencher's 0.05 bare-metal default because this laptop
+          # box is noisy. `--thresholds-reset` removes stale threshold models
+          # on the PR branch.
           bencher run \
             --adapter rust_criterion \
             --project infomeasure-rs \
             --branch "$CI_COMMIT_SOURCE_BRANCH" \
             --hash "$CI_COMMIT_SHA" \
             --start-point "$CI_COMMIT_TARGET_BRANCH" \
-            --start-point-clone-thresholds \
             --start-point-reset \
+            --threshold-measure latency \
+            --threshold-test percentage \
+            --threshold-max-sample-size 1 \
+            --threshold-upper-boundary 0.20 \
+            --thresholds-reset \
             --testbed "self-hosted-gpu i7-8750H base 2.2GHz no-turbo parallel3" \
             --error-on-alert \
             bash scripts/ci/bench_streams.sh
         else
+          # Main/base push is baseline collection only. No threshold model is
+          # created and alerts are not fatal. `--thresholds-reset` with no
+          # threshold flags clears the old main t-test models. A BMF version 1
+          # migration with changepoint/main thresholds is a follow-up.
           bencher run \
             --adapter rust_criterion \
             --project infomeasure-rs \
             --branch "$CI_COMMIT_BRANCH" \
             --hash "$CI_COMMIT_SHA" \
             --testbed "self-hosted-gpu i7-8750H base 2.2GHz no-turbo parallel3" \
-            --threshold-measure latency \
-            --threshold-test t_test \
-            --threshold-min-sample-size 10 \
-            --threshold-max-sample-size 128 \
-            --threshold-upper-boundary 0.99 \
             --thresholds-reset \
-            --error-on-alert \
             bash scripts/ci/bench_streams.sh
         fi
 

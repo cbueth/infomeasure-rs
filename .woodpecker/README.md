@@ -51,11 +51,12 @@ smoke test. A guard fails the run if only a software adapter is found.
 ### Benchmark Pipeline (`.woodpecker/bench.yml`)
 Runs Criterion benchmarks on the GPU runner and reports to
 [Bencher](https://bencher.dev/perf/infomeasure-rs): a PR comment on pull
-requests, and the threshold baseline on `main`. The suite is collected by
-`scripts/ci/bench_streams.sh`: **3 concurrent non-`*_parallel` streams**, then
-the `*_parallel` groups and the GPU groups alone. Cross-talk on this box stays
-within run-to-run noise at 3 concurrent groups but degrades at 4, and the
-4-thread `*_parallel`/GPU benches are the most sensitive, so they never co-run.
+requests, and baseline collection on `main` and `develop`. The suite is
+collected by `scripts/ci/bench_streams.sh`: **3 concurrent non-`*_parallel`
+streams**, then the `*_parallel` groups and the GPU groups alone. Cross-talk
+on this box stays within run-to-run noise at 3 concurrent groups but degrades
+at 4, and the 4-thread `*_parallel`/GPU benches are the most sensitive, so they
+never co-run.
 
 - **Testbed = environment.** Bencher keys comparisons and thresholds on
   (branch, testbed, measure), so `--testbed` names the machine's power state (and
@@ -63,8 +64,18 @@ within run-to-run noise at 3 concurrent groups but degrades at 4, and the
   across environments; the current testbed ends in `parallel3`.
 - **Pinned CPU clock.** The GPU runner runs at a fixed, throttling-free clock
   (TLP, no turbo) for stable timings.
-- **Alerts fail PRs** (`--error-on-alert`); if the clock or hardware changes,
-  bump the testbed name so the old thresholds are not applied.
+- **PR-only percentage gate.** Pull request runs compare the PR report against
+  the newest target-branch result and use a percentage latency threshold of
+  `0.20` (`--threshold-max-sample-size 1`). The 20% bound replaces Bencher's
+  `0.05` bare-metal default because this laptop box is noisy. Alerts fail the
+  PR via `--error-on-alert`, and `--thresholds-reset` removes stale threshold
+  models on the PR branch. If the clock or hardware changes, bump the testbed
+  name so the old thresholds are not applied.
+- **Main is baseline-only.** Push runs on `main` and `develop` collect and
+  store baseline reports without threshold models or `--error-on-alert`. They
+  pass `--thresholds-reset` with no threshold flags to remove the old `t_test`
+  models. BMF version 1 with a changepoint/main-threshold migration is a
+  follow-up.
 - **Dense/sparse guards.** The discrete-MLE benches (`mi/te/cmi/cte`) keep their
   default small base and add one large-alphabet point (`mle_b*` /
   `mle_alphabet_b*`), so Bencher tracks the dense joint, the sparse hash joint
