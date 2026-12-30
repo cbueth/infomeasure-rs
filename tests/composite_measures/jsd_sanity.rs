@@ -6,7 +6,8 @@
 
 use approx::assert_abs_diff_eq;
 use infomeasure::estimators::approaches::discrete::bayes::AlphaParam;
-use infomeasure::estimators::composite_measures::{jsd, jsd_kernel_1d, jsd_kernel_nd};
+use infomeasure::estimators::approaches::ordinal::ordinal_estimator::OrdinalEntropy;
+use infomeasure::estimators::composite_measures::{JsdError, jsd, jsd_kernel_1d, jsd_kernel_nd};
 use infomeasure::estimators::entropy::Entropy;
 use infomeasure::estimators::traits::{GlobalValue, ProbabilityMass};
 use ndarray::{Array1, Array2, array};
@@ -161,6 +162,149 @@ fn jsd_of_disjoint_deterministic_distributions_is_log_n(#[values(2, 3, 4)] n: us
         (n as f64).ln(),
         epsilon = 1e-12
     );
+}
+
+#[test]
+fn jsd_ordinal_single_input_is_zero_and_empty_is_error() {
+    let p = Entropy::new_ordinal(array![1.0, 2.0, 1.0, 2.0], 2);
+    assert_abs_diff_eq!(
+        jsd(std::slice::from_ref(&p), None).expect("valid single ordinal JSD input"),
+        0.0,
+        epsilon = 1e-12
+    );
+    let empty: [OrdinalEntropy; 0] = [];
+    assert_eq!(jsd(&empty, None), Err(JsdError::EmptyInputs));
+
+    let p = Entropy::new_ordinal(array![1.0, 2.0, 1.0, 2.0], 2);
+    let q = Entropy::new_ordinal(array![2.0, 1.0, 2.0, 1.0], 2);
+    let without_p = jsd(&[Entropy::new_ordinal(array![2.0, 1.0, 2.0, 1.0], 2)], None)
+        .expect("valid single ordinal JSD input");
+    let zero_weight = jsd(&[p, q], Some(&[0.0, 1.0])).expect("valid weighted ordinal JSD");
+    assert_abs_diff_eq!(zero_weight, without_p, epsilon = 1e-15);
+}
+
+#[rstest]
+#[case(vec![1.0, 2.0, 3.0, 4.0], vec![4.0, 3.0, 2.0, 1.0], 2)]
+#[case(vec![1.0, 2.0, 3.0, 4.0], vec![4.0, 3.0, 2.0, 1.0], 4)]
+#[case(vec![1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0], vec![4.0, 3.0, 2.0, 1.0, 4.0, 3.0, 2.0, 1.0], 4)]
+fn jsd_ordinal_canonical_keys_separate_opposite_patterns(
+    #[case] x: Vec<f64>,
+    #[case] y: Vec<f64>,
+    #[case] order: usize,
+) {
+    let d = jsd(
+        &[
+            Entropy::new_ordinal(Array1::from(x), order),
+            Entropy::new_ordinal(Array1::from(y), order),
+        ],
+        None,
+    )
+    .expect("valid ordinal JSD inputs");
+    assert_abs_diff_eq!(d, 2.0_f64.ln(), epsilon = 1e-12);
+}
+
+#[rstest]
+#[case(vec![1.0, 1.0, 1.0, 1.0, 2.0], vec![1.0, 2.0, 1.0, 1.0, 1.0], 2)]
+#[case(vec![1.0, 1.0, 1.0, 2.0, 1.0], vec![1.0, 1.0, 2.0, 1.0, 1.0], 3)]
+fn jsd_ordinal_swapped_first_occurrence_is_zero(
+    #[case] x: Vec<f64>,
+    #[case] y: Vec<f64>,
+    #[case] order: usize,
+) {
+    let d = jsd(
+        &[
+            Entropy::new_ordinal(Array1::from(x), order),
+            Entropy::new_ordinal(Array1::from(y), order),
+        ],
+        None,
+    )
+    .expect("valid ordinal JSD inputs");
+    assert_abs_diff_eq!(d, 0.0, epsilon = 1e-12);
+}
+
+#[rstest]
+#[case(vec![1.0, 1.0, 2.0, 2.0], vec![3.0, 3.0, 3.0, 3.0], 2, 1, 0.13230412471889824)]
+#[case(vec![1.0, 1.0, 2.0, 2.0], vec![2.0, 2.0, 1.0, 1.0], 2, 1, 0.13230412471889824)]
+#[case(vec![1.0, 2.0, 1.0, 2.0], vec![2.0, 1.0, 2.0, 1.0], 2, 1, 0.05663301226513251)]
+#[case(vec![1.0, 2.0, 3.0, 2.0, 1.0], vec![2.0, 3.0, 2.0, 1.0, 0.0], 2, 1, 0.03382207556860539)]
+#[case(vec![1.0, 2.0, 3.0, 2.0, 1.0], vec![2.0, 3.0, 2.0, 1.0, 0.0], 3, 1, 0.1438410362258904)]
+#[case(vec![1.0, 2.0, 3.0, 2.0, 1.0], vec![2.0, 3.0, 2.0, 1.0, 0.0, 1.0], 2, 1, 0.005059389928987468)]
+#[case(vec![1.0, 2.0, 3.0, 4.0], vec![4.0, 3.0, 2.0, 1.0], 3, 1, 0.6931471805599453)]
+#[case(vec![1.0, 2.0, 2.0, 1.0], vec![1.0, 1.0, 2.0, 2.0], 3, 1, 0.3465735902799726)]
+#[case(vec![1.0, 1.0, 1.0, 2.0], vec![2.0, 2.0, 2.0, 1.0], 3, 1, 0.21576155433883565)]
+#[case(vec![1.0, 2.0, 1.0, 2.0], vec![2.0, 2.0, 1.0, 1.0], 3, 1, 0.6931471805599452)]
+#[case(vec![1.0, 2.0, 3.0], vec![2.0, 1.0, 3.0], 2, 2, 0.6931471805599453)]
+#[case(vec![1.0, 1.0, 1.0], vec![1.0, 1.0, 2.0], 2, 2, 0.0)]
+#[case(vec![1.0, 1.0], vec![1.0, 2.0], 2, 1, 0.0)]
+#[case(vec![1.0, 2.0, 2.0], vec![1.0, 2.0, 3.0], 3, 1, 0.0)]
+fn jsd_ordinal_matches_python_reference_values(
+    #[case] x: Vec<f64>,
+    #[case] y: Vec<f64>,
+    #[case] order: usize,
+    #[case] step_size: usize,
+    #[case] expected: f64,
+) {
+    let d = jsd(
+        &[
+            Entropy::new_ordinal_with_step(Array1::from(x), order, step_size),
+            Entropy::new_ordinal_with_step(Array1::from(y), order, step_size),
+        ],
+        None,
+    )
+    .expect("valid ordinal JSD inputs");
+    assert_abs_diff_eq!(d, expected, epsilon = 1e-12);
+}
+
+#[test]
+fn jsd_ordinal_three_and_four_distributions_match_python() {
+    let d3 = jsd(
+        &[
+            Entropy::new_ordinal(array![1.0, 1.0, 2.0, 2.0], 2),
+            Entropy::new_ordinal(array![3.0, 3.0, 3.0, 3.0], 2),
+            Entropy::new_ordinal(array![1.0, 2.0, 1.0, 2.0], 2),
+        ],
+        None,
+    )
+    .expect("valid three-way ordinal JSD inputs");
+    assert_abs_diff_eq!(d3, 0.21217138943160424, epsilon = 1e-12);
+
+    let d4 = jsd(
+        &[
+            Entropy::new_ordinal(array![1.0, 1.0, 2.0, 2.0], 2),
+            Entropy::new_ordinal(array![3.0, 3.0, 3.0, 3.0], 2),
+            Entropy::new_ordinal(array![1.0, 2.0, 1.0, 2.0], 2),
+            Entropy::new_ordinal(array![4.0, 3.0, 2.0, 1.0], 2),
+        ],
+        None,
+    )
+    .expect("valid four-way ordinal JSD inputs");
+    assert_abs_diff_eq!(d4, 0.2440780604714019, epsilon = 1e-12);
+}
+
+#[test]
+fn jsd_ordinal_single_window_disjoint_keys_scale_log_n() {
+    let three = jsd(
+        &[
+            Entropy::new_ordinal(array![1.0, 2.0, 3.0], 3),
+            Entropy::new_ordinal(array![3.0, 2.0, 1.0], 3),
+            Entropy::new_ordinal(array![1.0, 3.0, 2.0], 3),
+        ],
+        None,
+    )
+    .expect("valid three-way single-window JSD inputs");
+    assert_abs_diff_eq!(three, 3.0_f64.ln(), epsilon = 1e-12);
+
+    let four = jsd(
+        &[
+            Entropy::new_ordinal(array![1.0, 2.0, 3.0], 3),
+            Entropy::new_ordinal(array![3.0, 2.0, 1.0], 3),
+            Entropy::new_ordinal(array![1.0, 3.0, 2.0], 3),
+            Entropy::new_ordinal(array![2.0, 1.0, 3.0], 3),
+        ],
+        None,
+    )
+    .expect("valid four-way single-window JSD inputs");
+    assert_abs_diff_eq!(four, 4.0_f64.ln(), epsilon = 1e-12);
 }
 
 #[rstest]

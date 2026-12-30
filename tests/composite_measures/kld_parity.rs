@@ -71,6 +71,22 @@ fn kld_ordinal_python_parity(#[values(2, 3, 4)] order: usize) {
     assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-10);
 }
 
+#[test]
+fn kld_ordinal_high_order_python_parity() {
+    let x_values: Vec<f64> = (0..18).map(|i| ((i * 7) % 19) as f64).collect();
+    let y_values = x_values[3..].to_vec();
+    let d_rust = Entropy::new_ordinal(Array1::from(x_values.clone()), 13)
+        .kld(&Entropy::new_ordinal(Array1::from(y_values.clone()), 13));
+    let kwargs = [
+        ("embedding_dim".to_string(), 13.to_string()),
+        ("stable".to_string(), "True".to_string()),
+    ];
+    let d_py = python::calculate_kld(&x_values, &y_values, "ordinal", &kwargs)
+        .expect("python kld ordinal high order");
+    assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-10);
+    assert_abs_diff_eq!(d_rust, 0.5 * 3.0_f64.ln() - 6.0_f64.ln(), epsilon = 1e-12);
+}
+
 #[rstest]
 #[case("box", 0.5)]
 #[case("gaussian", 1.0)]

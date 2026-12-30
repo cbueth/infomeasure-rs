@@ -65,27 +65,73 @@ fn jsd_shrink_python_parity(#[case] p: Vec<i32>, #[case] q: Vec<i32>) {
 }
 
 #[rstest]
-fn jsd_ordinal_python_parity(#[values(2, 3, 4)] order: usize) {
-    let x = Array1::from(vec![
-        1.0, 3.0, 2.0, 4.5, 3.5, 5.0, 2.5, 6.0, 4.0, 5.5, 3.0, 6.5,
-    ]);
-    let y = Array1::from(vec![
-        1.2, 2.8, 2.4, 4.1, 3.8, 5.3, 2.2, 6.4, 4.3, 5.1, 3.4, 6.2,
-    ]);
+#[case(
+    vec![1.0, 3.0, 2.0, 4.5, 3.5, 5.0, 2.5, 6.0, 4.0, 5.5, 3.0, 6.5],
+    vec![1.2, 2.8, 2.4, 4.1, 3.8, 5.3, 2.2, 6.4, 4.3, 5.1, 3.4, 6.2],
+    2, 1, true
+)]
+#[case(
+    vec![1.0, 2.0, 3.0, 4.0],
+    vec![4.0, 3.0, 2.0, 1.0],
+    4, 1, true
+)]
+#[case(
+    vec![1.0, 1.0, 2.0, 2.0],
+    vec![3.0, 3.0, 3.0, 3.0],
+    2, 1, true
+)]
+#[case(
+    vec![1.0, 1.0, 1.0, 2.0, 1.0],
+    vec![1.0, 1.0, 2.0, 1.0, 1.0],
+    3, 1, true
+)]
+#[case(
+    vec![1.0, 2.0, 3.0],
+    vec![2.0, 1.0, 3.0],
+    2, 2, true
+)]
+#[case(
+    vec![1.0, 2.0, 3.0, 2.0, 1.0],
+    vec![2.0, 3.0, 2.0, 1.0, 0.0, 1.0],
+    2, 1, true
+)]
+#[case(
+    vec![1.0, 1.0, 3.0, 2.0, 2.0, 1.0, 4.0, 2.0],
+    vec![1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0, 2.0],
+    4, 1, false
+)]
+fn jsd_ordinal_python_parity(
+    #[case] x: Vec<f64>,
+    #[case] y: Vec<f64>,
+    #[case] order: usize,
+    #[case] step_size: usize,
+    #[case] stable: bool,
+) {
     let d_rust = jsd(
         &[
-            Entropy::new_ordinal(x.clone(), order),
-            Entropy::new_ordinal(y.clone(), order),
+            Entropy::new_ordinal_with_step_and_stable(
+                Array1::from(x.clone()),
+                order,
+                step_size,
+                stable,
+            ),
+            Entropy::new_ordinal_with_step_and_stable(
+                Array1::from(y.clone()),
+                order,
+                step_size,
+                stable,
+            ),
         ],
         None,
     )
     .expect("valid ordinal JSD inputs");
+    let stable_str = if stable { "True" } else { "False" };
     let kwargs = [
         ("embedding_dim".to_string(), order.to_string()),
-        ("stable".to_string(), "True".to_string()),
+        ("step_size".to_string(), step_size.to_string()),
+        ("stable".to_string(), stable_str.to_string()),
     ];
-    let d_py = python::calculate_jsd(&[x.to_vec(), y.to_vec()], "ordinal", &kwargs)
-        .expect("python jsd ordinal");
+    let d_py = python::calculate_jsd(&[x, y], "ordinal", &kwargs).expect("python jsd ordinal");
     assert_abs_diff_eq!(d_rust, d_py, epsilon = 1e-10);
 }
 

@@ -98,3 +98,55 @@ fn ordinal_cross_entropy_python_parity_overlap_and_disjoint() {
         "Ordinal cross entropy (Rust vs Python, disjoint): {hcx_rust_disjoint:.10} vs {hcx_py_disjoint:.10}"
     );
 }
+
+#[test]
+fn ordinal_cross_entropy_order_two_ties_match_python() {
+    let x = Array1::from(vec![1.0, 1.0, 2.0]);
+    let y = Array1::from(vec![2.0, 1.0, 1.0]);
+    let ex = OrdinalEntropy::new_with_step_and_stable(x.clone(), 2, 1, true);
+    let ey = OrdinalEntropy::new_with_step_and_stable(y.clone(), 2, 1, true);
+    let h_rust = ex.cross_entropy(&ey);
+    assert_abs_diff_eq!(h_rust, 2.0_f64.ln(), epsilon = 1e-12);
+
+    let kwargs = [
+        ("embedding_dim".to_string(), 2.to_string()),
+        ("stable".to_string(), "True".to_string()),
+    ];
+    let h_py = python::calculate_ordinal_cross_entropy_two_float(
+        x.as_slice().unwrap(),
+        y.as_slice().unwrap(),
+        &kwargs,
+    )
+    .expect("python cross ordinal ties");
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-10);
+}
+
+#[test]
+fn ordinal_cross_entropy_high_order_disjoint_supports_are_zero() {
+    let mut x_values: Vec<f64> = (1..=13).map(|value| value as f64).collect();
+    x_values.push(0.0);
+    let mut y_values: Vec<f64> = (1..=13).rev().map(|value| value as f64).collect();
+    y_values.push(14.0);
+
+    let ex = OrdinalEntropy::new_with_step_and_stable(Array1::from(x_values), 13, 1, true);
+    let ey = OrdinalEntropy::new_with_step_and_stable(Array1::from(y_values), 13, 1, true);
+    assert_abs_diff_eq!(ex.cross_entropy(&ey), 0.0, epsilon = 1e-12);
+}
+
+#[test]
+fn ordinal_cross_entropy_high_order_matches_python() {
+    let x_values: Vec<f64> = (0..18).map(|i| ((i * 7) % 19) as f64).collect();
+    let y_values = x_values[3..].to_vec();
+    let ex = OrdinalEntropy::new_with_step_and_stable(Array1::from(x_values.clone()), 13, 1, true);
+    let ey = OrdinalEntropy::new_with_step_and_stable(Array1::from(y_values.clone()), 13, 1, true);
+    let h_rust = ex.cross_entropy(&ey);
+    assert_abs_diff_eq!(h_rust, 0.5 * 3.0_f64.ln(), epsilon = 1e-12);
+
+    let kwargs = [
+        ("embedding_dim".to_string(), 13.to_string()),
+        ("stable".to_string(), "True".to_string()),
+    ];
+    let h_py = python::calculate_ordinal_cross_entropy_two_float(&x_values, &y_values, &kwargs)
+        .expect("python cross ordinal high order");
+    assert_abs_diff_eq!(h_rust, h_py, epsilon = 1e-10);
+}

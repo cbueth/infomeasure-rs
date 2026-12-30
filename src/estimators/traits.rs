@@ -198,7 +198,11 @@ pub trait CrossEntropy<Rhs = Self> {
 /// - [JSD Guide](crate::guide::jsd) — Mixture-based divergence
 pub trait ProbabilityMass {
     /// Symbol type of the discrete alphabet.
-    type Key: std::hash::Hash + Eq + Copy;
+    ///
+    /// Keys are returned by value from an owned map, so implementations do not
+    /// need to be `Copy`. This allows canonical ordinal pattern keys whose
+    /// exact representation may own a slice for long single-window patterns.
+    type Key: std::hash::Hash + Eq;
     /// Normalized probabilities $p(x)$ over the estimator's support.
     fn pmf(&self) -> FxHashMap<Self::Key, f64>;
 }

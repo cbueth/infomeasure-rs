@@ -3,7 +3,10 @@ use crate::estimators::doc_macros::doc_snippets;
 //
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::sync::OnceLock;
+
 use ndarray::Array1;
+use rustc_hash::FxHashMap;
 
 use crate::estimators::approaches::discrete::discrete_utils::reduce_joint_space_compact;
 use crate::estimators::approaches::discrete::mle::DiscreteEntropy;
@@ -12,7 +15,8 @@ use crate::estimators::approaches::discrete::{
     DiscreteMutualInformation, DiscreteTransferEntropy,
 };
 use crate::estimators::approaches::ordinal::ordinal_utils::{
-    lehmer_code_with_fact, symbolize_series_compact,
+    OrdinalPatternKey, symbolize_series_compact, symbolize_series_simple_codes,
+    symbolize_series_simple_keys, symbolize_series_u64,
 };
 use crate::estimators::traits::{
     ConditionalMutualInformationEstimator, ConditionalTransferEntropyEstimator, CrossEntropy,
@@ -33,37 +37,75 @@ use ndarray::s;
 ///
 /// where $\mathcal{S}_d$ is the set of all $d!$ permutations of length $d$ (the `order`).
 ///
-/// This estimator converts a 1D time series into ordinal patterns of order `m` with
-/// step size fixed to 1 (to strictly match Python implementation). It uses the canonical
-/// `symbolize_series_u64` function internally to compute Lehmer codes (up to m ≤ 20),
-/// remaps them to compact i32 IDs, then computes Shannon entropy using the discrete estimator.
+/// This estimator converts a 1D time series into ordinal patterns of order `m`.
+/// Simple symbolization follows Python estimator precedence: order 1 constant
+/// keys, exact single-window raw argsort keys, order 2 step-1 comparison
+/// mapping, order 3 step-1 boolean mapping, then generic window argsort.
+///
+/// Internally the patterns are encoded as `i32` labels for the discrete entropy
+/// engine. Pattern lengths up to 12 use raw Lehmer codes and longer patterns use
+/// first-occurrence compact labels. Single-window cases need only one label.
+/// `ProbabilityMass` instead exposes canonical [`OrdinalPatternKey`] values that
+/// include the permutation length and exact pattern, so equal patterns merge
+/// across series in JSD even when their first occurrence order differs. The
+/// canonical map is computed lazily on first `pmf()` access from the retained
+/// series. Single-window keys use the full-series permutation length, matching
+/// Python tuple-key identity.
+///
+/// For generic symbolization with `stable = false`, windows up to 16 elements
+/// match NumPy's default argsort tie order. Windows of 17 or more elements with
+/// ties depend on NumPy's unstable tie order and are not guaranteed to match.
+/// Single-window symbolization ignores `stable`, so that same >= 17 tie
+/// limitation applies to both stability settings on the single-window path.
 ///
 /// Local values correspond to -ln p(pattern_t) for each window t.
 pub struct OrdinalEntropy {
     inner: DiscreteEntropy,
+    pattern_pmf: OnceLock<FxHashMap<OrdinalPatternKey, f64>>,
+    data: Array1<f64>,
     pub order: usize,
     pub step_size: usize,
     pub stable: bool,
 }
 
 impl CrossEntropy for OrdinalEntropy {
-    /// Compute ordinal cross-entropy H(p||q) between two series' ordinal pattern distributions.
-    /// Uses only the intersection of supports; if disjoint, returns 0.0 (parity with Python semantics).
+    /// Compute ordinal cross-entropy H(p||q) between two series using Python's
+    /// generic ordinal symbolization path.
+    ///
+    /// Uses only the intersection of canonical supports. If the supports are
+    /// disjoint, returns 0.0 to match Python cross-entropy semantics.
     fn cross_entropy(&self, other: &OrdinalEntropy) -> f64 {
-        // We assume they might have different data but they should ideally have same order/step/stable
-        // for the comparison to be meaningful, but the trait just takes &other.
-        // We use self's parameters for both if we want strict H(P||Q) where P and Q are same type of estimator.
-        // But here we'll just use their respective internal DiscreteEntropy.
-        self.inner.cross_entropy(&other.inner)
+        let p = generic_pattern_pmf(&self.data, self.order, self.step_size, self.stable);
+        let q = generic_pattern_pmf(&other.data, other.order, other.step_size, other.stable);
+        let mut h = 0.0_f64;
+        for (key, p_probability) in p {
+            if let Some(&q_probability) = q.get(&key)
+                && p_probability > 0.0
+                && q_probability > 0.0
+            {
+                h -= p_probability * q_probability.ln();
+            }
+        }
+        h
     }
 }
 
 impl ProbabilityMass for OrdinalEntropy {
-    type Key = i32;
+    type Key = OrdinalPatternKey;
 
-    /// Ordinal pattern distribution (delegates to the inner discrete estimator).
-    fn pmf(&self) -> rustc_hash::FxHashMap<i32, f64> {
-        self.inner.pmf()
+    /// Canonical ordinal pattern distribution keyed by exact pattern identity.
+    fn pmf(&self) -> FxHashMap<OrdinalPatternKey, f64> {
+        self.pattern_pmf
+            .get_or_init(|| {
+                let keys = symbolize_series_simple_keys(
+                    &self.data,
+                    self.order,
+                    self.step_size,
+                    self.stable,
+                );
+                pattern_probabilities(&keys)
+            })
+            .clone()
     }
 }
 
@@ -103,6 +145,53 @@ impl JointEntropy for OrdinalEntropy {
     }
 }
 
+/// Build normalized canonical pattern probabilities from per-window keys.
+fn pattern_probabilities(keys: &[OrdinalPatternKey]) -> FxHashMap<OrdinalPatternKey, f64> {
+    if keys.is_empty() {
+        return FxHashMap::default();
+    }
+    let mut counts: FxHashMap<OrdinalPatternKey, usize> = FxHashMap::default();
+    for key in keys {
+        if let Some(count) = counts.get_mut(key) {
+            *count += 1;
+        } else {
+            counts.insert(key.clone(), 1);
+        }
+    }
+    let total = keys.len() as f64;
+    counts
+        .into_iter()
+        .map(|(key, count)| (key, count as f64 / total))
+        .collect()
+}
+
+/// Canonical probability map for Python's generic ordinal cross-entropy path.
+fn generic_pattern_pmf(
+    data: &Array1<f64>,
+    order: usize,
+    step_size: usize,
+    stable: bool,
+) -> FxHashMap<OrdinalPatternKey, f64> {
+    let codes = symbolize_series_u64(data, order, step_size, stable);
+    if codes.is_empty() {
+        return FxHashMap::default();
+    }
+    let mut counts: FxHashMap<OrdinalPatternKey, usize> = FxHashMap::default();
+    for &code in codes.iter() {
+        let key = OrdinalPatternKey::from_lehmer(order, code);
+        if let Some(count) = counts.get_mut(&key) {
+            *count += 1;
+        } else {
+            counts.insert(key, 1);
+        }
+    }
+    let total = codes.len() as f64;
+    counts
+        .into_iter()
+        .map(|(key, count)| (key, count as f64 / total))
+        .collect()
+}
+
 impl OrdinalEntropy {
     /// Build from a single 1D time series.
     ///
@@ -124,55 +213,12 @@ impl OrdinalEntropy {
         step_size: usize,
         stable: bool,
     ) -> Self {
-        // Special-case m=3 to match Python estimator's optimized path and tie semantics
-        // Note: currently fast path always uses stable-like matching
-        let codes: Array1<i32> = if order == 3 && step_size == 1 {
-            let n = data.len();
-            if n < 3 {
-                Array1::zeros(0)
-            } else {
-                let mut out: Vec<i32> = Vec::with_capacity(n - 2);
-                // order == 3, so the factorial table is fixed: [1!, 2!] weights per window
-                let fact: [u128; 3] = [1u128, 1, 2];
-                for t in 0..(n - 2) {
-                    let x0 = data[t];
-                    let x1 = data[t + 1];
-                    let x2 = data[t + 2];
-                    let gt1 = x0 < x1; // 0 < 1
-                    let gt2 = x1 < x2; // 1 < 2
-                    let gt3 = x0 < x2; // 0 < 2
-                    // Map booleans to permutation as in Python fast path
-                    let perm: [usize; 3] = match (gt1, gt2, gt3) {
-                        (true, true, true) => [0, 1, 2],
-                        (true, false, true) => [0, 2, 1],
-                        (false, true, true) => [1, 0, 2],
-                        (true, false, false) => [1, 2, 0],
-                        (false, true, false) => [2, 0, 1],
-                        (false, false, false) => [2, 1, 0],
-                        // The remaining combinations (true,true,false) and (false,false,true)
-                        // are not realizable with strict < comparisons.
-                        _other => {
-                            // Should be unreachable due to transitivity of <; fallback to per-window stable argsort
-                            let w = [x0, x1, x2];
-                            use crate::estimators::approaches::ordinal::ordinal_utils::argsort;
-                            // Use a simple stable sort on indices 0..3
-                            let mut idx = [0usize, 1usize, 2usize];
-                            argsort(&w, &mut idx, stable);
-                            idx
-                        }
-                    };
-                    let code = lehmer_code_with_fact(&perm, &fact) as i32;
-                    out.push(code);
-                }
-                Array1::from(out)
-            }
-        } else {
-            // Use canonical symbolization (u64 internally, remapped to i32) for discrete estimator
-            symbolize_series_compact(&data, order, step_size, stable)
-        };
+        let codes = symbolize_series_simple_codes(&data, order, step_size, stable);
         let inner = DiscreteEntropy::new(codes);
         Self {
             inner,
+            pattern_pmf: OnceLock::new(),
+            data,
             order,
             step_size,
             stable,
